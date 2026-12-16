@@ -29,6 +29,8 @@ export type View = {
   base: string
   branches: Branch[]
   picked: string[]
+  /** Worktrees with changes not committed yet, so not landable: named so nothing goes missing silently. */
+  notReady: { name: string; path: string; note: string }[]
   /** The branches whose details are shown. */
   open: string[]
   log: Line[]

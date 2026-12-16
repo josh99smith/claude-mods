@@ -9,9 +9,9 @@ import type { Branch, Line, View } from '../types'
 
 const PANE = 'land-train'
 const TITLE = 'Land train'
-const IDLE: View = { phase: 'idle', base: '', branches: [], picked: [], open: [], log: [], dry: false, ok: false, error: '', steps: [], step: 0, stepAt: 0, startedAt: 0, now: 0, out: '', outLines: 0 }
+const IDLE: View = { phase: 'idle', base: '', branches: [], notReady: [], picked: [], open: [], log: [], dry: false, ok: false, error: '', steps: [], step: 0, stepAt: 0, startedAt: 0, now: 0, out: '', outLines: 0 }
 // (change the tag when View's fields change: it declines what an earlier version stored)
-const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-3' })
+const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-4' })
 
 /** The train running now, so Stop can signal it (module state: a reload ends the child anyway). */
 let running: Child | null = null
@@ -44,7 +44,7 @@ async function refresh($: EngineInterface) {
   }
   const last = r.stdout.trim().split('\n').pop() ?? ''
   try {
-    const got = JSON.parse(last) as { type: string; base?: string; branches?: Branch[]; text?: string }
+    const got = JSON.parse(last) as { type: string; base?: string; branches?: Branch[]; notReady?: View['notReady']; text?: string }
     if (got.type !== 'list') throw new Error(got.text ?? 'no list')
     const branches = got.branches ?? []
     await set($, v => ({
@@ -52,6 +52,7 @@ async function refresh($: EngineInterface) {
       phase: 'idle',
       base: got.base ?? '',
       branches,
+      notReady: got.notReady ?? [],
       // (keep what was ticked, where it's still waiting)
       picked: v.picked.filter(p => branches.some(b => b.name === p)),
       open: v.open.filter(p => branches.some(b => b.name === p)),
@@ -228,6 +229,16 @@ export const register: Register = on => {
                 )}
               </Box>
             ))}
+            {v.notReady.length > 0 && (
+              <Box flexDirection="column" paddingTop={1}>
+                <Text bold>Not ready ({v.notReady.length})</Text>
+                {v.notReady.map(w => (
+                  <Text dimColor>
+                    · {w.name}: {w.note}
+                  </Text>
+                ))}
+              </Box>
+            )}
           </Box>
         )}
 

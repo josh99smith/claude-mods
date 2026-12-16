@@ -56,6 +56,19 @@ test('ticking branches asks before landing, on every surface', async ($, on) => 
   await ui.unmount()
 })
 
+test('a worktree with uncommitted changes shows as not ready', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'land-train' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.cwd', () => ({ value: '/p' }))
+  const notReady = [{ name: 'worktree/kick', path: '/w/kick', note: 'changes not committed yet: commit them in that session, then refresh' }]
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ ...LIST, notReady }) + '\n', stderr: '' } as never }))
+  await $.command.run({ command: 'land-train', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Not ready \(1\)/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /worktree\/kick/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('nothing waiting says so', async ($, on) => {
   on('command.register', () => ({ value: { command: 'land-train' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -94,7 +107,7 @@ test('a running train shows its steps, a timer and the check\'s newest line', as
   await ui.press({ key: 'b:claude/a' })
   await ui.press({ key: 'land' })
   void ui.press({ key: 'yes' })
-  for (let i = 0; i < 50 && !(await ui.find({ type: 'Text', text: /career\.test/ })); i++) await new Promise(r => setTimeout(r, 10))
+  for (let i = 0; i < 50 && !(await ui.find({ type: 'Text', text: /career\.test/ })); i++) for (let k = 0; k < 20; k++) await Promise.resolve()
   expect(await ui.find({ type: 'Text', text: /▶ Running the check/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /✓ Stacking/ })).toBeDefined()
   expect(await ui.find({ type: 'Text', text: /· Pushing to main/ })).toBeDefined()

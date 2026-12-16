@@ -26,7 +26,9 @@ Several sessions landing on `main` at once race each other: each rebases, runs t
 during it, and goes round again. The land train lands them **together**.
 
 - **`/land-train`** opens a panel listing every branch with work `main` doesn't have: local worktrees and branches
-  cloud sessions pushed. Tick the ones to land, press **Land**, confirm.
+  cloud sessions pushed, and worktrees with no branch (shown as `worktree/<folder>`). Tick the ones to land, press
+  **Land**, confirm. Worktrees whose changes aren't committed yet are listed under **Not ready**, so nothing is missing
+  without a reason. A cloud session's work shows only once it has pushed its branch.
 - It stacks their commits onto `main` in a scratch worktree, runs your check **once**, and pushes **once** (one deploy).
 - A branch that conflicts is set aside and named; the rest still land.
 - A lock on the remote (`refs/land-train/lock`) stops two trains, from any machines, running at once. A crashed one's

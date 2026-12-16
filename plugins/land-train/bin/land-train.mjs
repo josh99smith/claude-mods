@@ -126,37 +126,68 @@ const matchesAny = (name, globs) => globs.some(g => globRe(g).test(name));
 
 // ---------------------------------------------------------------- the list
 
-/** Branches, local and on the remote, with commits the base doesn't have (by content: a commit already
- *  landed under another hash doesn't count). A name on both sides is one entry, the local copy preferred. */
-function candidates(top, cfg) {
+/** git without waiting on it, for the checks that can run side by side (each worktree's status). */
+function gitAsync(argv, opts = {}) {
+  return new Promise(done => {
+    let out = '';
+    const c = spawn('git', argv, { ...opts, windowsHide: true, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+    c.stdout.on('data', d => { out += d; });
+    c.on('error', () => done({ ok: false, out: '' }));
+    c.on('close', code => done({ ok: code === 0, out: out.trim() }));
+  });
+}
+
+/** Work with commits the base doesn't have (by content: a commit already landed under another hash doesn't
+ *  count): branches, local and on the remote (a name on both sides is one entry), and worktrees with no branch
+ *  (a detached worktree, as some projects' session tools make them), listed as `worktree/<folder>`. Also the
+ *  worktrees whose changes aren't committed yet, which can't land, so the person sees why they're missing.
+ *
+ *  Speed: git launches are slow on Windows (a list of 800 branches took 14,700 of them), so one for-each-ref
+ *  drops every branch already in the base or older than maxAgeDays, and only what's left is looked at. */
+async function candidates(top, cfg) {
   const { remote, base } = cfg;
   if (git(['rev-parse', '--is-shallow-repository']).out === 'true') must(git(['fetch', '--unshallow', remote]), 'git fetch --unshallow');
   must(git(['fetch', '--prune', remote]), 'git fetch');
   git(['fetch', '--prune', remote, `+${LANDED}*:${LANDED}*`]); // (none yet is fine)
   const baseRef = `${remote}/${base}`;
+  const now = Date.now() / 1000;
+  const fresh = t => now - t <= cfg.maxAgeDays * 86400;
 
-  const worktrees = new Map(); // branch → path
-  let path = null;
+  // The worktrees: which branch each holds, or its commit when it holds none.
+  const trees = [];
+  let cur = null;
   for (const l of lines(git(['worktree', 'list', '--porcelain']).out)) {
-    if (l.startsWith('worktree ')) path = l.slice(9);
-    else if (l.startsWith('branch refs/heads/')) worktrees.set(l.slice(18), path);
+    if (l.startsWith('worktree ')) trees.push(cur = { path: l.slice(9), branch: null, head: null });
+    else if (cur && l.startsWith('HEAD ')) cur.head = l.slice(5);
+    else if (cur && l.startsWith('branch refs/heads/')) cur.branch = l.slice(18);
   }
+  // (every worktree's status at once: the one slow call each, so side by side)
+  const statuses = await Promise.all(trees.map(t => (existsSync(t.path) ? gitAsync(['status', '--porcelain'], { cwd: t.path }) : { ok: false, out: '' })));
+  trees.forEach((t, i) => { t.dirty = statuses[i].ok && !!statuses[i].out; });
+  const byBranch = new Map(trees.filter(t => t.branch).map(t => [t.branch, t]));
 
-  const refs = new Map(); // name → { local, remote }
-  const fmt = '%(refname)';
-  for (const r of lines(git(['for-each-ref', '--format', fmt, 'refs/heads', `refs/remotes/${remote}`]).out)) {
+  // Branches not in the base, with their tip's time, in one call.
+  const refs = new Map(); // name → { local, remote, time }
+  const fmt = '%(refname)%00%(committerdate:unix)';
+  for (const r of lines(git(['for-each-ref', `--no-merged=${baseRef}`, '--format', fmt, 'refs/heads', `refs/remotes/${remote}`]).out)) {
+    const [full, t] = r.split('\0');
     let name, side;
-    if (r.startsWith('refs/heads/')) { name = r.slice(11); side = 'local'; }
-    else { name = r.slice(`refs/remotes/${remote}/`.length); side = 'remote'; }
-    if (name === 'HEAD' || name === base) continue;
+    if (full.startsWith('refs/heads/')) { name = full.slice(11); side = 'local'; }
+    else { name = full.slice(`refs/remotes/${remote}/`.length); side = 'remote'; }
+    if (name === 'HEAD' || name === base || !fresh(Number(t))) continue;
     if (!matchesAny(name, cfg.include) || matchesAny(name, cfg.exclude)) continue;
     const e = refs.get(name) ?? {};
-    e[side] = r;
+    e[side] = full;
     refs.set(name, e);
   }
+  // Worktrees with no branch, whose commit isn't in the base.
+  for (const t of trees) {
+    if (t.branch || !t.head || git(['merge-base', '--is-ancestor', t.head, baseRef]).ok) continue;
+    refs.set(`worktree/${t.path.split(/[\\/]/).pop()}`, { local: t.head, tree: t });
+  }
 
-  const now = Date.now() / 1000;
   const out = [];
+  const used = new Set();
   for (const [name, e] of refs) {
     let ref = e.local ?? e.remote;
     let note = '';
@@ -166,21 +197,22 @@ function candidates(top, cfg) {
       if (remoteOnly && !localOnly) ref = e.remote; // (the remote is ahead: a cloud session pushed)
       else if (remoteOnly && localOnly) note = `local and ${remote} copies differ: using the local one`;
     }
-    // (cheapest first: an old branch or one already in the base costs one git call each; the content
-    // comparison, which reads every base commit since the branch left it, runs only on what's left)
-    const [time, subject] = git(['log', '-1', '--no-merges', '--format=%ct%x00%s', ref]).out.split('\0');
-    if (now - Number(time) > cfg.maxAgeDays * 86400) continue;
-    if (git(['merge-base', '--is-ancestor', ref, baseRef]).ok) continue;
     const shas = unlanded(baseRef, ref, name);
-    const count = shas.length;
-    if (!count) continue;
-    const wt = worktrees.get(name);
-    const dirty = wt && existsSync(wt) ? !!git(['status', '--porcelain'], { cwd: wt }).out : false;
-    if (dirty) note = [note, 'its worktree has uncommitted changes, which will not land'].filter(Boolean).join('; ');
-    out.push({ name, ref, count, subject, time: Number(time), worktree: wt ?? null, dirty, note, ...details(baseRef, ref, shas) });
+    if (!shas.length) continue;
+    const [time, subject] = git(['log', '-1', '--no-merges', '--format=%ct%x00%s', ref]).out.split('\0');
+    const tree = e.tree ?? byBranch.get(name);
+    if (tree) used.add(tree.path);
+    if (tree?.dirty) note = [note, 'its worktree also has uncommitted changes, which will not land'].filter(Boolean).join('; ');
+    out.push({ name, ref, count: shas.length, subject, time: Number(time), worktree: tree?.path ?? null, dirty: !!tree?.dirty, note, ...details(baseRef, ref, shas) });
   }
   out.sort((a, b) => b.time - a.time);
-  return { base: baseRef, branches: out };
+
+  // Worktrees with changes and nothing committed to land: named, so nothing goes missing without a reason.
+  const main = trees[0]?.path;
+  const notReady = trees
+    .filter(t => t.dirty && !used.has(t.path) && t.path !== main)
+    .map(t => ({ name: t.branch ?? `worktree/${t.path.split(/[\\/]/).pop()}`, path: t.path, note: 'changes not committed yet: commit them in that session, then refresh' }));
+  return { base: baseRef, branches: out, notReady };
 }
 
 /** What a branch would bring, for a person deciding whether to land it: each waiting commit (newest first,
@@ -355,7 +387,7 @@ async function go(top, cfg) {
   const { remote, base } = cfg;
   plan(cfg);
   step('find');
-  const { branches } = candidates(top, cfg);
+  const { branches } = await candidates(top, cfg);
   const byName = new Map(branches.map(b => [b.name, b]));
   const picked = [];
   for (const n of names) {
@@ -450,10 +482,11 @@ async function main() {
   const cfg = settings(top);
   switch (cmd) {
     case 'list': {
-      const { base, branches } = candidates(top, cfg);
-      if (JSON_OUT) emit('list', { base, branches });
+      const { base, branches, notReady } = await candidates(top, cfg);
+      if (JSON_OUT) emit('list', { base, branches, notReady });
       else if (!branches.length) console.log(`nothing waiting: every branch is on ${base}`);
       else for (const b of branches) console.log(`${b.name}  (${b.count} commit(s)${b.worktree ? ', worktree' : ''})  ${b.subject}${b.note ? `\n    note: ${b.note}` : ''}`);
+      for (const n of notReady) console.log(`not ready: ${n.name}  (${n.note})`);
       return;
     }
     case 'go': return go(top, cfg);
