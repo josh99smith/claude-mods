@@ -1,0 +1,401 @@
+#!/usr/bin/env node
+// land-train: land several sessions' branches on the base branch together, in one go.
+//
+// Sessions that each land on their own race each other: each rebases, runs the slow check, and finds the
+// base moved under it while it checked, so it goes round again. The train stacks the picked branches'
+// unlanded commits onto the base in a scratch worktree, runs the project's check once on the result, and
+// pushes once (one deploy). A branch that conflicts is set aside and named; the rest still land. A lock on
+// the remote (refs/land-train/lock) keeps two trains, from any machines, from running at once.
+//
+//   node land-train.mjs list [--json]                    branches with work the base doesn't have
+//   node land-train.mjs go <branch>... [--dry] [--json]  land them, in the order given
+//   node land-train.mjs unlock                           clear a lock this or a crashed train left
+//
+// Run it from anywhere inside the project's git repository. Settings come from .claude/land.json in the
+// project (all optional; see the README). No dependencies: Node 18+ and git.
+
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+const LOCK_REF = 'refs/land-train/lock';
+/** Where the train marks each branch tip it landed, so the commits it took aren't offered again (they landed
+ *  under new hashes, and a later commit on the same branch would otherwise bring them back). */
+const LANDED = 'refs/land-train/landed/';
+/** A lock older than this was left by a train that crashed: the next one takes it over. */
+const STALE_LOCK_MIN = 30;
+/** How long a train waits for another's lock before giving up. */
+const WAIT_LOCK_MIN = 25;
+/** How often the base may move under a train (a plain land beside it) before it gives up. */
+const ATTEMPTS = 5;
+
+const args = process.argv.slice(2);
+const cmd = args[0];
+const JSON_OUT = args.includes('--json');
+const DRY = args.includes('--dry');
+const names = args.slice(1).filter(a => !a.startsWith('--'));
+// (a reader that goes away, the pane closed, mustn't crash the train between its steps and leave the lock held)
+process.stdout.on('error', () => {});
+
+// ---------------------------------------------------------------- output
+
+/** One event: a JSON line for the pane (--json), a plain line for a person. */
+function emit(type, data = {}) {
+  if (JSON_OUT) process.stdout.write(JSON.stringify({ type, ...data }) + '\n');
+  else if (type === 'say') console.log(data.text);
+  else if (type === 'branch') console.log(`  ${data.status.padEnd(8)} ${data.name}${data.note ? `: ${data.note}` : ''}`);
+  else if (type === 'done') console.log(data.ok ? `\n${data.text}` : `\nSTOPPED: ${data.text}`);
+}
+const say = text => emit('say', { text });
+
+function fail(text, extra = {}) {
+  emit('done', { ok: false, text, ...extra });
+  process.exitCode = 1;
+}
+
+// ---------------------------------------------------------------- git
+
+function sh(bin, argv, opts = {}) {
+  const r = spawnSync(bin, argv, {
+    encoding: 'utf8',
+    maxBuffer: 64 * 1024 * 1024,
+    windowsHide: true,
+    ...opts,
+    env: { ...process.env, GIT_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0', ...(opts.env || {}) },
+  });
+  return { ok: r.status === 0, code: r.status, out: (r.stdout || '').trim(), err: (r.stderr || '').trim() };
+}
+const git = (argv, opts) => sh('git', argv, opts);
+function must(r, what) {
+  if (!r.ok) throw new Error(`${what} failed: ${r.err || r.out}`);
+  return r.out;
+}
+const lines = s => s.split(/\r?\n/).filter(Boolean);
+
+// ---------------------------------------------------------------- settings
+
+function settings(top) {
+  const file = join(top, '.claude', 'land.json');
+  const own = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
+  return {
+    remote: own.remote ?? 'origin',
+    base: own.base ?? 'main',
+    /** Shell command run once on the stacked result; a non-zero exit stops the train. */
+    check: own.check ?? null,
+    /** Shell command run before the check (the project's own safety guards); same rule. */
+    guard: own.guard ?? null,
+    /** When every file landing matches one of these, the check is skipped (prose has nothing to check). */
+    skipCheckFor: own.skipCheckFor ?? ['*.md'],
+    /** Folders linked from the main checkout into the scratch worktree, so the check has its dependencies. */
+    link: own.link ?? ['node_modules'],
+    /** A conflict on a number both sides bumped is settled as the larger plus one. */
+    bump: own.bump ?? [],
+    /** Branches listed: those whose name matches one of these (* any run of characters). */
+    include: own.include ?? ['*'],
+    exclude: own.exclude ?? [],
+    /** Branches whose newest commit is older than this are left off the list. */
+    maxAgeDays: own.maxAgeDays ?? 30,
+  };
+}
+
+const globRe = g => new RegExp('^' + g.split('*').map(p => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
+const matchesAny = (name, globs) => globs.some(g => globRe(g).test(name));
+
+// ---------------------------------------------------------------- the list
+
+/** Branches, local and on the remote, with commits the base doesn't have (by content: a commit already
+ *  landed under another hash doesn't count). A name on both sides is one entry, the local copy preferred. */
+function candidates(top, cfg) {
+  const { remote, base } = cfg;
+  if (git(['rev-parse', '--is-shallow-repository']).out === 'true') must(git(['fetch', '--unshallow', remote]), 'git fetch --unshallow');
+  must(git(['fetch', '--prune', remote]), 'git fetch');
+  git(['fetch', '--prune', remote, `+${LANDED}*:${LANDED}*`]); // (none yet is fine)
+  const baseRef = `${remote}/${base}`;
+
+  const worktrees = new Map(); // branch → path
+  let path = null;
+  for (const l of lines(git(['worktree', 'list', '--porcelain']).out)) {
+    if (l.startsWith('worktree ')) path = l.slice(9);
+    else if (l.startsWith('branch refs/heads/')) worktrees.set(l.slice(18), path);
+  }
+
+  const refs = new Map(); // name → { local, remote }
+  const fmt = '%(refname)';
+  for (const r of lines(git(['for-each-ref', '--format', fmt, 'refs/heads', `refs/remotes/${remote}`]).out)) {
+    let name, side;
+    if (r.startsWith('refs/heads/')) { name = r.slice(11); side = 'local'; }
+    else { name = r.slice(`refs/remotes/${remote}/`.length); side = 'remote'; }
+    if (name === 'HEAD' || name === base) continue;
+    if (!matchesAny(name, cfg.include) || matchesAny(name, cfg.exclude)) continue;
+    const e = refs.get(name) ?? {};
+    e[side] = r;
+    refs.set(name, e);
+  }
+
+  const now = Date.now() / 1000;
+  const out = [];
+  for (const [name, e] of refs) {
+    let ref = e.local ?? e.remote;
+    let note = '';
+    if (e.local && e.remote) {
+      const remoteOnly = Number(git(['rev-list', '--count', `${e.local}..${e.remote}`]).out);
+      const localOnly = Number(git(['rev-list', '--count', `${e.remote}..${e.local}`]).out);
+      if (remoteOnly && !localOnly) ref = e.remote; // (the remote is ahead: a cloud session pushed)
+      else if (remoteOnly && localOnly) note = `local and ${remote} copies differ: using the local one`;
+    }
+    const count = unlanded(baseRef, ref, name).length;
+    if (!count) continue;
+    const [time, subject] = git(['log', '-1', '--format=%ct%x00%s', ref]).out.split('\0');
+    if (now - Number(time) > cfg.maxAgeDays * 86400) continue;
+    const wt = worktrees.get(name);
+    const dirty = wt && existsSync(wt) ? !!git(['status', '--porcelain'], { cwd: wt }).out : false;
+    if (dirty) note = [note, 'its worktree has uncommitted changes, which will not land'].filter(Boolean).join('; ');
+    out.push({ name, ref, count, subject, time: Number(time), worktree: wt ?? null, dirty, note });
+  }
+  out.sort((a, b) => b.time - a.time);
+  return { base: baseRef, branches: out };
+}
+
+/** The commits of `ref` to land on `onto`, oldest first: not merges, not on it already by content, and not
+ *  ones a train landed before (behind the branch's marker). */
+function unlanded(onto, ref, name, cwd) {
+  const at = cwd ? { cwd } : {};
+  const commits = lines(git(['rev-list', '--reverse', '--no-merges', '--cherry-pick', '--right-only', `${onto}...${ref}`], at).out);
+  const marker = git(['rev-parse', '-q', '--verify', `${LANDED}${name}`], at).out;
+  if (!marker) return commits;
+  const done = new Set(lines(git(['rev-list', marker], at).out));
+  return commits.filter(c => !done.has(c));
+}
+
+// ---------------------------------------------------------------- the lock
+
+/** Takes the remote lock, waiting for another train's. Returns the lock commit to release, or null when
+ *  the remote won't take the ref (then the train runs unlocked, and still never forces the base). */
+async function takeLock(top, remote) {
+  const empty = must(git(['mktree'], { input: '' }), 'git mktree');
+  const who = `${process.env.USER || process.env.USERNAME || 'someone'}@${hostname()} ${new Date().toISOString()}`;
+  const mine = must(git(['commit-tree', empty, '-m', `land-train lock: ${who}`]), 'git commit-tree');
+  const started = Date.now();
+  let told = false;
+  for (;;) {
+    const took = git(['push', `--force-with-lease=${LOCK_REF}:`, remote, `${mine}:${LOCK_REF}`]);
+    if (took.ok) return mine;
+    const held = git(['ls-remote', remote, LOCK_REF]).out.split(/\s/)[0];
+    if (!held) {
+      say(`the remote won't take the lock ref (${lines(took.err).pop() || 'refused'}): running without it`);
+      return null;
+    }
+    git(['fetch', remote, `+${LOCK_REF}:${LOCK_REF}`]);
+    const [at, msg] = git(['log', '-1', '--format=%ct%x00%s', held]).out.split('\0');
+    const ageMin = (Date.now() / 1000 - Number(at)) / 60;
+    if (ageMin > STALE_LOCK_MIN) {
+      say(`taking over a lock left ${Math.round(ageMin)} minutes ago (${msg || held})`);
+      if (git(['push', `--force-with-lease=${LOCK_REF}:${held}`, remote, `${mine}:${LOCK_REF}`]).ok) return mine;
+      continue;
+    }
+    if (!told) { say(`another landing holds the lock (${msg || held}): waiting for it`); told = true; }
+    if (Date.now() - started > WAIT_LOCK_MIN * 60000) throw new Error(`gave up waiting ${WAIT_LOCK_MIN} minutes for the lock (${msg}); if no landing is running, run unlock`);
+    await new Promise(r => setTimeout(r, 15000));
+  }
+}
+
+function releaseLock(remote, mine) {
+  if (!mine) return;
+  const r = git(['push', `--force-with-lease=${LOCK_REF}:${mine}`, remote, `:${LOCK_REF}`]);
+  if (!r.ok) say(`couldn't release the lock (${lines(r.err).pop()}); it goes stale in ${STALE_LOCK_MIN} minutes`);
+}
+
+// ---------------------------------------------------------------- stacking
+
+/** Settles a conflict on a number both sides bumped (a cache VERSION) as the larger plus one. */
+function settleBump(wt, file, rules) {
+  const rule = rules.find(r => r.file === file);
+  if (!rule) return false;
+  const path = join(wt, file);
+  const text = readFileSync(path, 'utf8');
+  let all = true;
+  const fixed = text.replace(/<<<<<<<[^\n]*\n[\s\S]*?\n>>>>>>>[^\n]*\n/g, hunk => {
+    // (every line on both sides must be that one numbered line: anything else in the hunk is a real conflict)
+    const body = hunk.split('\n').filter(l => l && !/^(<<<<<<<|=======|>>>>>>>|\|\|\|\|\|\|\|)/.test(l));
+    const found = body.map(l => l.match(new RegExp(rule.pattern)));
+    if (found.length < 2 || found.some(m => !m || Number.isNaN(Number(m[1])))) { all = false; return hunk; }
+    const next = Math.max(...found.map(m => Number(m[1]))) + 1;
+    say(`  ${file}: both sides bumped it, took ${next}`);
+    const m = found[0];
+    return body[0].replace(m[0], m[0].replace(m[1], String(next))) + '\n';
+  });
+  if (!all || fixed.includes('<<<<<<<')) return false;
+  writeFileSync(path, fixed);
+  return true;
+}
+
+/** Cherry-picks each branch's unlanded commits onto the scratch worktree, in order. */
+function stack(wt, cfg, picked) {
+  const results = [];
+  for (const b of picked) {
+    const before = must(git(['rev-parse', 'HEAD'], { cwd: wt }), 'git rev-parse');
+    const commits = unlanded('HEAD', b.ref, b.name, wt);
+    if (!commits.length) { results.push({ ...b, status: 'empty', note: 'nothing left to land' }); emit('branch', { name: b.name, status: 'empty', note: 'nothing left to land' }); continue; }
+    let trouble = null;
+    for (const c of commits) {
+      let r = git(['cherry-pick', '--allow-empty', c], { cwd: wt });
+      if (r.ok) continue;
+      if (/empty/i.test(r.err + r.out) && !lines(git(['diff', '--name-only', '--diff-filter=U'], { cwd: wt }).out).length) {
+        git(['cherry-pick', '--skip'], { cwd: wt });
+        continue;
+      }
+      const conflicted = lines(git(['diff', '--name-only', '--diff-filter=U'], { cwd: wt }).out);
+      if (conflicted.length && conflicted.every(f => settleBump(wt, f, cfg.bump))) {
+        git(['add', ...conflicted], { cwd: wt });
+        r = git(['-c', 'core.editor=true', 'cherry-pick', '--continue'], { cwd: wt });
+        if (r.ok) continue;
+      }
+      git(['cherry-pick', '--abort'], { cwd: wt });
+      trouble = conflicted.length ? `conflicts in ${conflicted.join(', ')}` : (lines(r.err).pop() || 'cherry-pick failed');
+      break;
+    }
+    if (trouble) {
+      git(['reset', '--hard', before], { cwd: wt });
+      results.push({ ...b, status: 'skipped', note: trouble });
+      emit('branch', { name: b.name, status: 'skipped', note: `${trouble} (land it on its own after resolving)` });
+    } else {
+      results.push({ ...b, status: 'stacked', note: `${commits.length} commit(s)` });
+      emit('branch', { name: b.name, status: 'stacked', note: `${commits.length} commit(s)` });
+    }
+  }
+  return results;
+}
+
+/** The child the train is waiting on (the guard or the check), killed if the train is stopped. */
+let child = null;
+
+/** Runs a project command in the scratch worktree: null when it passed, else the tail of what it printed. */
+function runStep(label, command, wt) {
+  say(`${label}: ${command}`);
+  return new Promise(done => {
+    let tail = '';
+    child = spawn(command, { cwd: wt, shell: true, stdio: JSON_OUT ? ['ignore', 'pipe', 'pipe'] : 'inherit', windowsHide: true });
+    const keep = d => { tail = (tail + d).slice(-8000); };
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    child.on('error', e => { child = null; done(String(e.message)); });
+    child.on('close', code => { child = null; done(code === 0 ? null : lines(tail).slice(-15).join('\n') || `exit ${code}`); });
+  });
+}
+
+// ---------------------------------------------------------------- go
+
+async function go(top, cfg) {
+  if (!names.length) return fail('name at least one branch to land (list shows them)');
+  const { remote, base } = cfg;
+  const { branches } = candidates(top, cfg);
+  const byName = new Map(branches.map(b => [b.name, b]));
+  const picked = [];
+  for (const n of names) {
+    const b = byName.get(n);
+    if (b) picked.push(b);
+    else emit('branch', { name: n, status: 'empty', note: 'no unlanded work under that name' });
+  }
+  if (!picked.length) return fail('none of those branches has work to land');
+
+  const mainCheckout = lines(git(['worktree', 'list', '--porcelain']).out)[0].slice(9);
+  const wt = mkdtempSync(join(tmpdir(), 'land-train-'));
+  rmSync(wt, { recursive: true, force: true }); // (git worktree add makes it)
+  let lock = null;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (existsSync(wt)) git(['worktree', 'remove', '--force', wt]);
+    rmSync(wt, { recursive: true, force: true });
+    git(['worktree', 'prune']);
+    releaseLock(remote, lock);
+  };
+  // (stopped mid-way, from the pane or Ctrl+C: put the lock back rather than leave it to go stale)
+  for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { child?.kill(); say('stopped: nothing landed'); cleanup(); process.exit(130); });
+  try {
+    if (!DRY) lock = await takeLock(top, remote);
+    for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+      must(git(['fetch', remote, base]), 'git fetch');
+      const baseSha = must(git(['rev-parse', `${remote}/${base}`]), 'git rev-parse');
+      if (existsSync(wt)) { git(['worktree', 'remove', '--force', wt]); rmSync(wt, { recursive: true, force: true }); }
+      must(git(['worktree', 'add', '--detach', wt, baseSha]), 'git worktree add');
+      for (const l of cfg.link) {
+        const from = join(mainCheckout, l);
+        if (existsSync(from) && !existsSync(join(wt, l))) symlinkSync(from, join(wt, l), process.platform === 'win32' ? 'junction' : 'dir');
+      }
+      say(`stacking onto ${remote}/${base} (${baseSha.slice(0, 8)})${attempt > 1 ? `, attempt ${attempt}` : ''}`);
+      const results = stack(wt, cfg, picked);
+      const landing = results.filter(r => r.status === 'stacked');
+      const skipped = results.filter(r => r.status === 'skipped');
+      if (!landing.length) return fail('nothing could be stacked', { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+      const count = git(['rev-list', '--count', `${baseSha}..HEAD`], { cwd: wt }).out;
+
+      if (DRY) {
+        emit('done', { ok: true, dry: true, text: `dry run: ${landing.length} branch(es), ${count} commit(s) would land; nothing was pushed`, landed: landing.map(l => l.name), skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+        return;
+      }
+
+      if (cfg.guard) {
+        const bad = await runStep('guard', cfg.guard, wt);
+        if (bad) return fail(`the guard stopped the train:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+      }
+      const files = lines(git(['diff', '--name-only', `${baseSha}..HEAD`], { cwd: wt }).out);
+      if (!cfg.check) say('no check set in .claude/land.json: pushing unchecked');
+      else if (files.length && files.every(f => matchesAny(f, cfg.skipCheckFor) || matchesAny(f.split('/').pop(), cfg.skipCheckFor))) say('only files the check skips are landing: no check to run');
+      else {
+        const bad = await runStep('check', cfg.check, wt);
+        if (bad) return fail(`the check failed on the stacked result, so nothing landed. Land fewer branches to find which one breaks it:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+      }
+
+      const push = git(['push', remote, `HEAD:refs/heads/${base}`], { cwd: wt });
+      if (push.ok) {
+        const marks = landing.map(l => `+${must(git(['rev-parse', l.ref]), 'git rev-parse')}:${LANDED}${l.name}`);
+        const marked = git(['push', remote, ...marks]);
+        if (!marked.ok) say(`landed, but couldn't mark the branches as landed (${lines(marked.err).pop()}): they may be offered again`);
+        emit('done', {
+          ok: true,
+          text: `landed ${landing.length} branch(es), ${count} commit(s), on ${base}: ${landing.map(l => l.name).join(', ')}${skipped.length ? `\nset aside: ${skipped.map(s => `${s.name} (${s.note})`).join('; ')}` : ''}`,
+          landed: landing.map(l => l.name),
+          skipped: skipped.map(s => ({ name: s.name, note: s.note })),
+        });
+        return;
+      }
+      if (!/fetch first|non-fast-forward|rejected|stale info/i.test(push.err)) return fail(`push to ${base} failed:\n${push.err}`);
+      say(`${base} moved while checking (a landing outside the train): stacking again`);
+    }
+    fail(`${base} kept moving ${ATTEMPTS} times over: try again in a moment`);
+  } finally {
+    cleanup();
+  }
+}
+
+// ---------------------------------------------------------------- main
+
+async function main() {
+  const topR = git(['rev-parse', '--show-toplevel']);
+  if (!topR.ok) return fail('not inside a git repository');
+  const top = resolve(topR.out);
+  const cfg = settings(top);
+  switch (cmd) {
+    case 'list': {
+      const { base, branches } = candidates(top, cfg);
+      if (JSON_OUT) emit('list', { base, branches });
+      else if (!branches.length) console.log(`nothing waiting: every branch is on ${base}`);
+      else for (const b of branches) console.log(`${b.name}  (${b.count} commit(s)${b.worktree ? ', worktree' : ''})  ${b.subject}${b.note ? `\n    note: ${b.note}` : ''}`);
+      return;
+    }
+    case 'go': return go(top, cfg);
+    case 'unlock': {
+      const r = git(['push', cfg.remote, `:${LOCK_REF}`]);
+      say(r.ok ? 'lock cleared' : `no lock cleared: ${lines(r.err).pop()}`);
+      return;
+    }
+    default:
+      console.error('usage: land-train list [--json] | go <branch>... [--dry] [--json] | unlock');
+      process.exitCode = 2;
+  }
+}
+
+main().catch(e => fail(String(e?.message ?? e)));

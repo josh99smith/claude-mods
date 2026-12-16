@@ -20,6 +20,50 @@ it stands for: one whose `#id` the task names, or with the same words. On a boar
 A cloud session's list lives in its container, so it never reaches your computer's list: give the project a board
 (above) to have cloud and local sessions share one list.
 
+## land-train
+
+Several sessions landing on `main` at once race each other: each rebases, runs the slow check, finds `main` moved
+during it, and goes round again. The land train lands them **together**.
+
+- **`/land-train`** opens a panel listing every branch with work `main` doesn't have: local worktrees and branches
+  cloud sessions pushed. Tick the ones to land, press **Land**, confirm.
+- It stacks their commits onto `main` in a scratch worktree, runs your check **once**, and pushes **once** (one deploy).
+- A branch that conflicts is set aside and named; the rest still land.
+- A lock on the remote (`refs/land-train/lock`) stops two trains, from any machines, running at once. A crashed one's
+  lock goes stale after 30 minutes. **Stop** in the panel, or Ctrl+C, releases it.
+- Landed tips are marked under `refs/land-train/landed/<branch>`, so those commits are never offered again.
+- **Dry run** stacks and reports without the check or the push.
+- It never touches a session's worktree or branch. Their next rebase drops what landed.
+
+Run it from your computer. A cloud container's git proxy may refuse the push to `main`.
+
+### Settings: `.claude/land.json` in each project (all optional)
+
+```json
+{
+  "remote": "origin",
+  "base": "main",
+  "check": "npm run check",
+  "guard": "node tools/my-guards.mjs",
+  "skipCheckFor": ["*.md"],
+  "link": ["node_modules"],
+  "bump": [{ "file": "public/sw.js", "pattern": "const VERSION = 'v(\\d+)'" }],
+  "include": ["*"],
+  "exclude": ["dependabot/*"],
+  "maxAgeDays": 30
+}
+```
+
+- `check`: a shell command run once on the stacked result; failing stops the train. With none, it pushes unchecked.
+- `guard`: a command run before the check, for a project's own safety rules.
+- `skipCheckFor`: when every landing file matches, the check is skipped.
+- `link`: folders linked from the main checkout into the scratch worktree, so the check has its dependencies.
+- `bump`: a conflict where both sides bumped this numbered line settles as the larger number plus one.
+- `include` / `exclude` / `maxAgeDays`: which branches the list offers.
+
+From a terminal: `node <plugin folder>/bin/land-train.mjs list | go <branch>... [--dry] | unlock` (`--json` for lines a
+program reads). Needs Node 18+ and git.
+
 ## Install
 
 On your computer, for every project (this repo is private, so the machine needs GitHub access to it: `gh auth login` or an SSH key):
@@ -27,6 +71,7 @@ On your computer, for every project (this repo is private, so the machine needs 
 ```
 claude plugin marketplace add josh99smith/claude-mods
 claude plugin install next-steps@claude-mods --scope user
+claude plugin install land-train@claude-mods --scope user
 ```
 
 or inside Claude Code: `/plugin install next-steps --marketplace josh99smith/claude-mods`, then pick user scope.
@@ -70,4 +115,4 @@ Add to its `.claude/settings.json` (a local Claude Code installs it from the mar
 
 ## Develop
 
-`claude plugin test plugins/next-steps` runs its tests; `claude plugin validate .` checks the marketplace and manifests.
+`claude plugin test plugins/<mod>` runs a mod's tests; `claude plugin validate .` checks the marketplace and manifests.
