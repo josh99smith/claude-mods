@@ -31,7 +31,7 @@ async function refresh($: EngineInterface) {
   const cwd = await $.session.cwd()
   let r
   try {
-    r = await $.process.run(['node', script($), 'list', '--json'], { cwd, timeoutMs: 180_000 })
+    r = await $.process.run(['node', script($), 'list', '--json'], { cwd, timeoutMs: 600_000 })
   } catch (err) {
     await set($, v => ({ ...v, phase: 'idle', error: `couldn't run node: ${String(err)}` }))
     return
@@ -148,6 +148,8 @@ export const register: Register = on => {
         </Box>
 
         {v.error !== '' && <Text color="error">{v.error}</Text>}
+
+        {v.phase === 'loading' && <Text dimColor>Fetching and comparing every branch with {v.base || 'main'}: up to a minute on a big repo.</Text>}
 
         {v.phase !== 'running' && v.phase !== 'confirm' && (
           <Box flexDirection="column">

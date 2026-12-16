@@ -144,10 +144,13 @@ function candidates(top, cfg) {
       if (remoteOnly && !localOnly) ref = e.remote; // (the remote is ahead: a cloud session pushed)
       else if (remoteOnly && localOnly) note = `local and ${remote} copies differ: using the local one`;
     }
+    // (cheapest first: an old branch or one already in the base costs one git call each; the content
+    // comparison, which reads every base commit since the branch left it, runs only on what's left)
+    const [time, subject] = git(['log', '-1', '--no-merges', '--format=%ct%x00%s', ref]).out.split('\0');
+    if (now - Number(time) > cfg.maxAgeDays * 86400) continue;
+    if (git(['merge-base', '--is-ancestor', ref, baseRef]).ok) continue;
     const count = unlanded(baseRef, ref, name).length;
     if (!count) continue;
-    const [time, subject] = git(['log', '-1', '--format=%ct%x00%s', ref]).out.split('\0');
-    if (now - Number(time) > cfg.maxAgeDays * 86400) continue;
     const wt = worktrees.get(name);
     const dirty = wt && existsSync(wt) ? !!git(['status', '--porcelain'], { cwd: wt }).out : false;
     if (dirty) note = [note, 'its worktree has uncommitted changes, which will not land'].filter(Boolean).join('; ');

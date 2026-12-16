@@ -28,10 +28,10 @@ test('ticking branches asks before landing, on every surface', async ($, on) => 
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.cwd', () => ({ value: '/p' }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LIST) + '\n', stderr: '' } }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LIST) + '\n', stderr: '' } as never }))
 
   await $.session.start({ cwd: '/p', surface: 'desktop', isInteractive: true })
-  await $.command.run({ command: 'land-train', args: '' })
+  await $.command.run({ command: 'land-train', args: '' } as never)
 
   for (const surface of ['terminal', 'desktop', 'vscode', 'mobile'] as const) {
     const ui = await $.ui.mount({ ...PANE, surface })
@@ -56,8 +56,8 @@ test('nothing waiting says so', async ($, on) => {
   on('command.register', () => ({ value: { command: 'land-train' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.cwd', () => ({ value: '/p' }))
-  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ ...LIST, branches: [] }) + '\n', stderr: '' } }))
-  await $.command.run({ command: 'land-train', args: '' })
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify({ ...LIST, branches: [] }) + '\n', stderr: '' } as never }))
+  await $.command.run({ command: 'land-train', args: '' } as never)
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect(await ui.find({ type: 'Text', text: /Nothing waiting/ })).toBeDefined()
   await ui.unmount()
