@@ -486,7 +486,7 @@ async function main() {
       if (JSON_OUT) emit('list', { base, branches, notReady });
       else if (!branches.length) console.log(`nothing waiting: every branch is on ${base}`);
       else for (const b of branches) console.log(`${b.name}  (${b.count} commit(s)${b.worktree ? ', worktree' : ''})  ${b.subject}${b.note ? `\n    note: ${b.note}` : ''}`);
-      for (const n of notReady) console.log(`not ready: ${n.name}  (${n.note})`);
+      if (!JSON_OUT) for (const n of notReady) console.log(`not ready: ${n.name}  (${n.note})`);
       return;
     }
     case 'go': return go(top, cfg);

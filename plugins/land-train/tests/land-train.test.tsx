@@ -69,6 +69,19 @@ test('a worktree with uncommitted changes shows as not ready', async ($, on) => 
   await ui.unmount()
 })
 
+test('stray lines around the list do not break it', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'land-train' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.cwd', () => ({ value: '/p' }))
+  const stdout = 'hint: something git said\r\n' + JSON.stringify(LIST) + '\r\nnot ready: worktree/x (changes not committed yet)\r\n'
+  on('process.run', () => ({ value: { exitCode: 0, stdout, stderr: '' } as never }))
+  await $.command.run({ command: 'land-train', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /couldn't list/ })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /claude\/a/ })).toBeDefined()
+  await ui.unmount()
+})
+
 test('nothing waiting says so', async ($, on) => {
   on('command.register', () => ({ value: { command: 'land-train' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))

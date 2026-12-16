@@ -42,7 +42,8 @@ async function refresh($: EngineInterface) {
     await set($, v => ({ ...v, phase: 'idle', error: `couldn't run node: ${String(err)}` }))
     return
   }
-  const last = r.stdout.trim().split('\n').pop() ?? ''
+  // (the list is the one JSON line that says so; anything else a git hook or the shell printed is passed over)
+  const last = r.stdout.split(/\r?\n/).reverse().find(l => l.trim().startsWith('{"type":"list"')) ?? r.stdout.trim().split(/\r?\n/).pop() ?? ''
   try {
     const got = JSON.parse(last) as { type: string; base?: string; branches?: Branch[]; notReady?: View['notReady']; text?: string }
     if (got.type !== 'list') throw new Error(got.text ?? 'no list')
