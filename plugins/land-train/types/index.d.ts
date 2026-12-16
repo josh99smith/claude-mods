@@ -9,6 +9,13 @@ export type Branch = {
   worktree: string | null
   dirty: boolean
   note: string
+  /** The commits waiting to land, newest first (at most 30). */
+  commits: { sha: string; time: number; author: string; subject: string }[]
+  /** The files the branch changes, most-changed first (at most 40), and the totals over all of them. */
+  files: { path: string; add: number; del: number }[]
+  fileCount: number
+  added: number
+  removed: number
 }
 
 /** One line of a train's progress. */
@@ -22,6 +29,8 @@ export type View = {
   base: string
   branches: Branch[]
   picked: string[]
+  /** The branches whose details are shown. */
+  open: string[]
   log: Line[]
   dry: boolean
   ok: boolean

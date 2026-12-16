@@ -18,8 +18,8 @@ const LIST = {
   type: 'list',
   base: 'origin/main',
   branches: [
-    { name: 'claude/a', ref: 'refs/heads/claude/a', count: 2, subject: 'The ball sits in the hands', time: 0, worktree: '/w/a', dirty: false, note: '' },
-    { name: 'claude/b', ref: 'refs/remotes/origin/claude/b', count: 1, subject: 'Docs', time: 0, worktree: null, dirty: false, note: '' },
+    { name: 'claude/a', ref: 'refs/heads/claude/a', count: 2, subject: 'The ball sits in the hands', time: 0, worktree: '/w/a', dirty: false, note: '', commits: [{ sha: 'abc1234', time: 0, author: 'Claude', subject: 'The ball sits in the hands' }], files: [{ path: 'src/model.ts', add: 12, del: 3 }], fileCount: 1, added: 12, removed: 3 },
+    { name: 'claude/b', ref: 'refs/remotes/origin/claude/b', count: 1, subject: 'Docs', time: 0, worktree: null, dirty: false, note: '', commits: [{ sha: 'abc1234', time: 0, author: 'Claude', subject: 'Docs' }], files: [{ path: 'src/model.ts', add: 12, del: 3 }], fileCount: 1, added: 12, removed: 3 },
   ],
 }
 
@@ -41,6 +41,10 @@ test('ticking branches asks before landing, on every surface', async ($, on) => 
   }
 
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /src\/model\.ts/ })).toBeUndefined()
+  await ui.press({ key: 'd:claude/a' })
+  expect(await ui.find({ type: 'Text', text: /src\/model\.ts/ })).toBeDefined()
+  expect((await ui.find({ key: 'd:claude/a' }))?.text).toBe('Hide')
   await ui.press({ key: 'b:claude/a' })
   await ui.press({ key: 'b:claude/b' })
   expect((await ui.find({ key: 'land' }))?.text).toMatch(/Land 2 selected/)

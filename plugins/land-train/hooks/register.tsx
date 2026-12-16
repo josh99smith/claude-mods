@@ -9,9 +9,9 @@ import type { Branch, Line, View } from '../types'
 
 const PANE = 'land-train'
 const TITLE = 'Land train'
-const IDLE: View = { phase: 'idle', base: '', branches: [], picked: [], log: [], dry: false, ok: false, error: '' }
+const IDLE: View = { phase: 'idle', base: '', branches: [], picked: [], open: [], log: [], dry: false, ok: false, error: '' }
 // (change the tag when View's fields change: it declines what an earlier version stored)
-const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-1' })
+const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-2' })
 
 /** The train running now, so Stop can signal it (module state: a reload ends the child anyway). */
 let running: Child | null = null
@@ -48,6 +48,7 @@ async function refresh($: EngineInterface) {
       branches,
       // (keep what was ticked, where it's still waiting)
       picked: v.picked.filter(p => branches.some(b => b.name === p)),
+      open: v.open.filter(p => branches.some(b => b.name === p)),
       error: '',
     }))
   } catch (err) {
@@ -136,6 +137,8 @@ export const register: Register = on => {
     const toggle = (name: string) => () =>
       set($, x => ({ ...x, picked: x.picked.includes(name) ? x.picked.filter(p => p !== name) : [...x.picked, name] }))
     const n = v.picked.length
+    const show = (name: string) => () =>
+      set($, x => ({ ...x, open: x.open.includes(name) ? x.open.filter(p => p !== name) : [...x.open, name] }))
 
     return (
       <Box flexDirection="column" gap={1}>
@@ -155,16 +158,44 @@ export const register: Register = on => {
           <Box flexDirection="column">
             {v.branches.length === 0 && v.phase !== 'loading' && <Text dimColor>Nothing waiting: every branch is on {v.base || 'main'}.</Text>}
             {v.branches.map(b => (
-              <Button key={`b:${b.name}`} plain onPress={toggle(b.name)}>
-                <Box flexDirection="column">
-                  <Text>
-                    {v.picked.includes(b.name) ? '☑' : '☐'} <Text bold>{b.name}</Text>
-                    <Text dimColor>  {b.count} commit{b.count === 1 ? '' : 's'} · {ago(b.time)}{b.worktree ? ' · worktree' : ''}</Text>
-                  </Text>
-                  <Text dimColor>   {b.subject}</Text>
-                  {b.note !== '' && <Text color="warning">   ⚠ {b.note}</Text>}
+              <Box key={`row:${b.name}`} flexDirection="column">
+                <Box flexDirection="row" gap={1}>
+                  <Button key={`b:${b.name}`} plain onPress={toggle(b.name)}>
+                    <Box flexDirection="column">
+                      <Text>
+                        {v.picked.includes(b.name) ? '☑' : '☐'} <Text bold>{b.name}</Text>
+                        <Text dimColor>  {b.count} commit{b.count === 1 ? '' : 's'} · {b.fileCount} file{b.fileCount === 1 ? '' : 's'} (+{b.added} −{b.removed}) · {ago(b.time)}{b.worktree ? ' · worktree' : ''}</Text>
+                      </Text>
+                      <Text dimColor>   {b.subject}</Text>
+                    </Box>
+                  </Button>
+                  <Box flexGrow={1} />
+                  <Button key={`d:${b.name}`} dimColor onPress={show(b.name)}>
+                    {v.open.includes(b.name) ? 'Hide' : 'Details'}
+                  </Button>
                 </Box>
-              </Button>
+                {b.note !== '' && <Text color="warning">   ⚠ {b.note}</Text>}
+                {v.open.includes(b.name) && (
+                  <Box flexDirection="column" paddingLeft={3}>
+                    <Text bold>Commits</Text>
+                    {b.commits.map(c => (
+                      <Text>
+                        • {c.subject} <Text dimColor>{c.sha} · {c.author} · {ago(c.time)}</Text>
+                      </Text>
+                    ))}
+                    {b.count > b.commits.length && <Text dimColor>  … and {b.count - b.commits.length} older</Text>}
+                    <Text bold>Files</Text>
+                    <Box mono flexDirection="column">
+                      {b.files.map(f => (
+                        <Text>
+                          <Text color="success">{`+${f.add}`.padStart(6)}</Text> <Text color="error">{`−${f.del}`.padEnd(6)}</Text> {f.path}
+                        </Text>
+                      ))}
+                    </Box>
+                    {b.fileCount > b.files.length && <Text dimColor>  … and {b.fileCount - b.files.length} more files</Text>}
+                  </Box>
+                )}
+              </Box>
             ))}
           </Box>
         )}

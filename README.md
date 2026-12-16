@@ -32,6 +32,7 @@ during it, and goes round again. The land train lands them **together**.
 - A lock on the remote (`refs/land-train/lock`) stops two trains, from any machines, running at once. A crashed one's
   lock goes stale after 30 minutes. **Stop** in the panel, or Ctrl+C, releases it.
 - Landed tips are marked under `refs/land-train/landed/<branch>`, so those commits are never offered again.
+- **Details** on a branch shows every commit waiting to land and the files it changes (+/− lines).
 - **Dry run** stacks and reports without the check or the push.
 - It never touches a session's worktree or branch. Their next rebase drops what landed.
 

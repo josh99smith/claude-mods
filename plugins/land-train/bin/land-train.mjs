@@ -149,15 +149,37 @@ function candidates(top, cfg) {
     const [time, subject] = git(['log', '-1', '--no-merges', '--format=%ct%x00%s', ref]).out.split('\0');
     if (now - Number(time) > cfg.maxAgeDays * 86400) continue;
     if (git(['merge-base', '--is-ancestor', ref, baseRef]).ok) continue;
-    const count = unlanded(baseRef, ref, name).length;
+    const shas = unlanded(baseRef, ref, name);
+    const count = shas.length;
     if (!count) continue;
     const wt = worktrees.get(name);
     const dirty = wt && existsSync(wt) ? !!git(['status', '--porcelain'], { cwd: wt }).out : false;
     if (dirty) note = [note, 'its worktree has uncommitted changes, which will not land'].filter(Boolean).join('; ');
-    out.push({ name, ref, count, subject, time: Number(time), worktree: wt ?? null, dirty, note });
+    out.push({ name, ref, count, subject, time: Number(time), worktree: wt ?? null, dirty, note, ...details(baseRef, ref, shas) });
   }
   out.sort((a, b) => b.time - a.time);
   return { base: baseRef, branches: out };
+}
+
+/** What a branch would bring, for a person deciding whether to land it: each waiting commit (newest first,
+ *  up to 30) and the files the branch changes against where it left the base (up to 40, most-changed first). */
+function details(baseRef, ref, shas) {
+  const commits = lines(git(['log', '--no-walk=sorted', '--format=%h%x00%ct%x00%an%x00%s', ...shas.slice(-30)]).out).map(l => {
+    const [sha, t, author, subject] = l.split('\0');
+    return { sha, time: Number(t), author, subject };
+  });
+  const files = lines(git(['diff', '--numstat', `${baseRef}...${ref}`]).out).map(l => {
+    const [a, d, ...p] = l.split('\t');
+    return { path: p.join('\t'), add: Number(a) || 0, del: Number(d) || 0 };
+  });
+  files.sort((x, y) => y.add + y.del - (x.add + x.del));
+  return {
+    commits,
+    files: files.slice(0, 40),
+    fileCount: files.length,
+    added: files.reduce((n, f) => n + f.add, 0),
+    removed: files.reduce((n, f) => n + f.del, 0),
+  };
 }
 
 /** The commits of `ref` to land on `onto`, oldest first: not merges, not on it already by content, and not
