@@ -66,3 +66,40 @@ test('nothing waiting says so', async ($, on) => {
   expect(await ui.find({ type: 'Text', text: /Nothing waiting/ })).toBeDefined()
   await ui.unmount()
 })
+
+test('a running train shows its steps, a timer and the check\'s newest line', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'land-train' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.cwd', () => ({ value: '/p' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LIST) + '\n', stderr: '' } as never }))
+  on('process.open', () => ({ value: { token: 'train' } as never }))
+  on('process.signal', () => ({ value: undefined }))
+  const steps = ['Fetching and finding the branches', 'Taking the landing lock', 'Stacking the branches onto main', 'Running the check: npm run check', 'Pushing to main']
+  let finish: () => void = () => {}
+  const held = new Promise<void>(r => { finish = r })
+  const pieces = [
+    JSON.stringify({ type: 'step', n: 4, of: 5, label: steps[3], steps }) + '\n' + JSON.stringify({ type: 'out', text: '✓ src/career.test.ts (64 tests)', lines: 120 }) + '\n',
+  ]
+  let reads = 0
+  on('process.read', async () => {
+    reads++
+    if (reads === 1) return { value: { stream: 'stdout', text: pieces[0] } as never }
+    await held
+    return { value: { exit: { code: 0 } } as never }
+  })
+  await $.command.run({ command: 'land-train', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'b:claude/a' })
+  await ui.press({ key: 'land' })
+  void ui.press({ key: 'yes' })
+  for (let i = 0; i < 50 && !(await ui.find({ type: 'Text', text: /career\.test/ })); i++) await new Promise(r => setTimeout(r, 10))
+  expect(await ui.find({ type: 'Text', text: /▶ Running the check/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /✓ Stacking/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /· Pushing to main/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /120 lines/ })).toBeDefined()
+  expect(await ui.find({ key: 'stop' })).toBeDefined()
+  finish()
+  await ui.unmount()
+})

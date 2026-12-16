@@ -9,15 +9,21 @@ import type { Branch, Line, View } from '../types'
 
 const PANE = 'land-train'
 const TITLE = 'Land train'
-const IDLE: View = { phase: 'idle', base: '', branches: [], picked: [], open: [], log: [], dry: false, ok: false, error: '' }
+const IDLE: View = { phase: 'idle', base: '', branches: [], picked: [], open: [], log: [], dry: false, ok: false, error: '', steps: [], step: 0, stepAt: 0, startedAt: 0, now: 0, out: '', outLines: 0 }
 // (change the tag when View's fields change: it declines what an earlier version stored)
-const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-2' })
+const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-3' })
 
 /** The train running now, so Stop can signal it (module state: a reload ends the child anyway). */
 let running: Child | null = null
 
 const script = ($: EngineInterface) => `${$.plugin.root}/bin/land-train.mjs`
 const set = ($: EngineInterface, fn: (v: View) => View) => update($, view, fn)
+
+/** m:ss */
+function clock(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
 
 function ago(sec: number): string {
   const m = Math.max(0, Math.round((Date.now() / 1000 - sec) / 60))
@@ -62,7 +68,19 @@ async function launch($: EngineInterface, dry: boolean) {
   if (!v.picked.length || running) return
   // (in the list's order, newest first, as the person saw them)
   const names = v.branches.map(b => b.name).filter(n => v.picked.includes(n))
-  await set($, x => ({ ...x, phase: 'running', dry, ok: false, error: '', log: [] }))
+  const t0 = Date.now()
+  await set($, x => ({
+    ...x, phase: 'running', dry, ok: false, error: '', log: [],
+    steps: [], step: 0, stepAt: t0, startedAt: t0, now: t0, out: '', outLines: 0,
+  }))
+  // (a tick a second, so the timers move and the status line says the train is alive even while the check is quiet)
+  const tick = $.clock.every(1000, () => {
+    void set($, x => ({ ...x, now: Date.now() })).then(async () => {
+      const v = await read($, view)
+      const label = v.steps[v.step - 1] ?? 'Starting'
+      $.ui.status(`Land train ${v.step}/${v.steps.length || '?'}: ${label} · ${clock(v.now - v.startedAt)}`)
+    })
+  })
   const cwd = await $.session.cwd()
   const argv = ['node', script($), 'go', ...names, '--json', ...(dry ? ['--dry'] : [])]
   let token: Child
@@ -78,7 +96,18 @@ async function launch($: EngineInterface, dry: boolean) {
   const take = async (raw: string) => {
     let line: Line
     try {
-      const e = JSON.parse(raw) as { type: string; text?: string; name?: string; status?: string; note?: string; ok?: boolean }
+      const e = JSON.parse(raw) as {
+        type: string; text?: string; name?: string; status?: string; note?: string; ok?: boolean
+        n?: number; steps?: string[]; lines?: number
+      }
+      if (e.type === 'step') {
+        await set($, x => ({ ...x, step: e.n ?? x.step, steps: e.steps ?? x.steps, stepAt: Date.now(), out: '', outLines: 0 }))
+        return
+      }
+      if (e.type === 'out') {
+        await set($, x => ({ ...x, out: e.text ?? '', outLines: e.lines ?? x.outLines }))
+        return
+      }
       if (e.type === 'branch') line = { kind: 'branch', status: e.status, text: `${e.name}${e.note ? `: ${e.note}` : ''}` }
       else if (e.type === 'done') {
         ended = true
@@ -107,6 +136,8 @@ async function launch($: EngineInterface, dry: boolean) {
     // (the token ended: the child was stopped or the stream failed; the log says how far it got)
   }
   running = null
+  tick.cancel()
+  $.ui.status(undefined)
   if (buf.trim()) await take(buf.trim())
   await set($, x => ({ ...x, phase: 'done', error: ended ? x.error : x.error || 'the train stopped before it finished: nothing landed after the last line above' }))
   if (!dry) await refresh($).then(() => set($, x => ({ ...x, phase: 'done' })))
@@ -131,7 +162,7 @@ export const register: Register = on => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Progress } = $.ui.resolve(e)
     const v = await read($, view)
     const busy = v.phase === 'running' || v.phase === 'loading'
     const toggle = (name: string) => () =>
@@ -216,9 +247,41 @@ export const register: Register = on => {
           </Box>
         )}
 
+        {v.phase === 'running' && (
+          <Box flexDirection="column" gap={1}>
+            <Text bold>
+              {v.dry ? 'Dry run' : 'Landing'} {v.picked.length} branch{v.picked.length === 1 ? '' : 'es'} · {clock(v.now - v.startedAt)}
+            </Text>
+            <Progress
+              label={v.steps[v.step - 1] ?? 'Starting'}
+              value={v.steps.length ? v.step - 1 : undefined}
+              max={v.steps.length || undefined}
+              valueText={v.steps.length ? `Step ${v.step} of ${v.steps.length}` : 'Starting'}
+            />
+            <Box flexDirection="column">
+              {v.steps.length === 0 && <Text>▶ Starting…</Text>}
+              {v.steps.map((label, i) =>
+                i + 1 < v.step ? (
+                  <Text color="success">✓ {label}</Text>
+                ) : i + 1 === v.step ? (
+                  <Text bold>▶ {label} <Text dimColor>{clock(v.now - v.stepAt)}</Text></Text>
+                ) : (
+                  <Text dimColor>· {label}</Text>
+                ),
+              )}
+            </Box>
+            {v.out !== '' && (
+              <Box flexDirection="column">
+                <Text dimColor>Output so far: {v.outLines} line{v.outLines === 1 ? '' : 's'}</Text>
+                <Box mono><Text dimColor>{v.out.length > 110 ? v.out.slice(0, 110) + '…' : v.out}</Text></Box>
+              </Box>
+            )}
+          </Box>
+        )}
+
         {(v.phase === 'running' || v.phase === 'done') && v.log.length > 0 && (
           <Box flexDirection="column">
-            <Text bold>{v.phase === 'running' ? (v.dry ? 'Dry run…' : 'Landing…') : v.dry ? 'Dry run' : v.ok ? 'Landed' : 'Stopped'}</Text>
+            <Text bold>{v.phase === 'running' ? 'Log' : v.dry ? 'Dry run' : v.ok ? `Landed in ${clock(v.now - v.startedAt)}` : 'Stopped'}</Text>
             {v.log.map(l =>
               l.kind === 'branch' ? (
                 <Text color={l.status === 'skipped' ? 'warning' : l.status === 'stacked' ? 'success' : undefined}>

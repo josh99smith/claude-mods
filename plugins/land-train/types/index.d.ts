@@ -32,6 +32,16 @@ export type View = {
   /** The branches whose details are shown. */
   open: string[]
   log: Line[]
+  /** The running train's steps, the one it's on (1-based, 0 before the first), and when it started each. */
+  steps: string[]
+  step: number
+  stepAt: number
+  startedAt: number
+  /** Now, as the panel's one-second tick last set it, so the timers redraw. */
+  now: number
+  /** The newest line the guard or the check printed, and how many lines so far. */
+  out: string
+  outLines: number
   dry: boolean
   ok: boolean
   error: string

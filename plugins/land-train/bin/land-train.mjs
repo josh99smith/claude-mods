@@ -49,6 +49,28 @@ function emit(type, data = {}) {
 }
 const say = text => emit('say', { text });
 
+/** The train's steps, in order, so the panel can draw where it is (`plan` sets them once the settings are read). */
+let steps = [];
+function plan(cfg) {
+  steps = DRY
+    ? [['find', 'Fetching and finding the branches'], ['stack', 'Stacking the branches onto ' + cfg.base]]
+    : [
+        ['find', 'Fetching and finding the branches'],
+        ['lock', 'Taking the landing lock'],
+        ['stack', 'Stacking the branches onto ' + cfg.base],
+        ...(cfg.guard ? [['guard', 'Running the guard: ' + cfg.guard]] : []),
+        ['check', cfg.check ? 'Running the check: ' + cfg.check : 'No check set'],
+        ['push', 'Pushing to ' + cfg.base],
+      ];
+}
+/** Says the train moved to a step (by its key). */
+function step(key) {
+  const i = steps.findIndex(s => s[0] === key);
+  if (i < 0) return;
+  emit('step', { n: i + 1, of: steps.length, key, label: steps[i][1], steps: steps.map(s => s[1]) });
+  if (!JSON_OUT) console.log(`[${i + 1}/${steps.length}] ${steps[i][1]}`);
+}
+
 function fail(text, extra = {}) {
   emit('done', { ok: false, text, ...extra });
   process.exitCode = 1;
@@ -301,7 +323,24 @@ function runStep(label, command, wt) {
   return new Promise(done => {
     let tail = '';
     child = spawn(command, { cwd: wt, shell: true, stdio: JSON_OUT ? ['ignore', 'pipe', 'pipe'] : 'inherit', windowsHide: true });
-    const keep = d => { tail = (tail + d).slice(-8000); };
+    // (the command's own output, passed on as it comes so a long check shows it is alive: its newest line, a few
+    // times a second at most, and a count of the lines so far)
+    let partial = '';
+    let count = 0;
+    let latest = '';
+    let sent = 0;
+    const keep = d => {
+      tail = (tail + d).slice(-8000);
+      if (!JSON_OUT) return;
+      const got = (partial + d).split(/\r?\n|\r/);
+      partial = got.pop() ?? '';
+      // (colour codes and blank lines are noise in a one-line readout)
+      const real = got.map(l => l.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').trim()).filter(Boolean);
+      if (!real.length) return;
+      count += real.length;
+      latest = real[real.length - 1];
+      if (Date.now() - sent > 250) { sent = Date.now(); emit('out', { text: latest.slice(0, 200), lines: count }); }
+    };
     child.stdout?.on('data', keep);
     child.stderr?.on('data', keep);
     child.on('error', e => { child = null; done(String(e.message)); });
@@ -314,6 +353,8 @@ function runStep(label, command, wt) {
 async function go(top, cfg) {
   if (!names.length) return fail('name at least one branch to land (list shows them)');
   const { remote, base } = cfg;
+  plan(cfg);
+  step('find');
   const { branches } = candidates(top, cfg);
   const byName = new Map(branches.map(b => [b.name, b]));
   const picked = [];
@@ -340,8 +381,9 @@ async function go(top, cfg) {
   // (stopped mid-way, from the pane or Ctrl+C: put the lock back rather than leave it to go stale)
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { child?.kill(); say('stopped: nothing landed'); cleanup(); process.exit(130); });
   try {
-    if (!DRY) lock = await takeLock(top, remote);
+    if (!DRY) { step('lock'); lock = await takeLock(top, remote); }
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
+      step('stack');
       must(git(['fetch', remote, base]), 'git fetch');
       const baseSha = must(git(['rev-parse', `${remote}/${base}`]), 'git rev-parse');
       if (existsSync(wt)) { git(['worktree', 'remove', '--force', wt]); rmSync(wt, { recursive: true, force: true }); }
@@ -363,9 +405,11 @@ async function go(top, cfg) {
       }
 
       if (cfg.guard) {
+        step('guard');
         const bad = await runStep('guard', cfg.guard, wt);
         if (bad) return fail(`the guard stopped the train:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
       }
+      step('check');
       const files = lines(git(['diff', '--name-only', `${baseSha}..HEAD`], { cwd: wt }).out);
       if (!cfg.check) say('no check set in .claude/land.json: pushing unchecked');
       else if (files.length && files.every(f => matchesAny(f, cfg.skipCheckFor) || matchesAny(f.split('/').pop(), cfg.skipCheckFor))) say('only files the check skips are landing: no check to run');
@@ -374,6 +418,7 @@ async function go(top, cfg) {
         if (bad) return fail(`the check failed on the stacked result, so nothing landed. Land fewer branches to find which one breaks it:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
       }
 
+      step('push');
       const push = git(['push', remote, `HEAD:refs/heads/${base}`], { cwd: wt });
       if (push.ok) {
         const marks = landing.map(l => `+${must(git(['rev-parse', l.ref]), 'git rev-parse')}:${LANDED}${l.name}`);
