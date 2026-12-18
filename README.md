@@ -30,7 +30,13 @@ during it, and goes round again. The land train lands them **together**.
   **Land**, confirm. Worktrees whose changes aren't committed yet are listed under **Not ready**, so nothing is missing
   without a reason. A cloud session's work shows only once it has pushed its branch.
 - It stacks their commits onto `main` in a scratch worktree, runs your check **once**, and pushes **once** (one deploy).
-- A branch that conflicts is set aside and named; the rest still land.
+- **Conflicts settle themselves.** A conflicted pick goes first to git's rerere (a conflict settled once is
+  settled the same way next time), then the `bump` rule, then Claude Code run headless in the scratch worktree,
+  which keeps both sides' intent and may edit only the conflicted files. The commit it settled says so in a
+  `Land-train:` line. If the check then fails, the train stacks again without the branches it settled, so the rest
+  still land. Only what none of them settles is set aside and named.
+- **The list warns first**: a branch that changes the same files as another waiting branch says `shares files with …`.
+- A crashed train's scratch worktree is never offered as a branch, and the next train removes it.
 - A lock on the remote (`refs/land-train/lock`) stops two trains, from any machines, running at once. A crashed one's
   lock goes stale after 30 minutes. **Stop** in the panel, or Ctrl+C, releases it.
 - Landed tips are marked under `refs/land-train/landed/<branch>`, so those commits are never offered again.
@@ -55,7 +61,10 @@ Run it from your computer. A cloud container's git proxy may refuse the push to 
   "bump": [{ "file": "public/sw.js", "pattern": "const VERSION = 'v(\\d+)'" }],
   "include": ["*"],
   "exclude": ["dependabot/*"],
-  "maxAgeDays": 30
+  "maxAgeDays": 30,
+  "resolve": "claude",
+  "resolveMinutes": 15,
+  "resolveModel": ""
 }
 ```
 
@@ -65,6 +74,9 @@ Run it from your computer. A cloud container's git proxy may refuse the push to 
 - `link`: folders linked from the main checkout into the scratch worktree, so the check has its dependencies.
 - `bump`: a conflict where both sides bumped this numbered line settles as the larger number plus one.
 - `include` / `exclude` / `maxAgeDays`: which branches the list offers.
+- `resolve`: who settles a conflict: `"claude"` (default; needs `claude` on the PATH, signed in), any other shell
+  command (it gets the brief on stdin and edits the files in place), or `false` to set conflicted branches aside.
+  `resolveMinutes` caps one conflict; `resolveModel` picks the model (empty: Claude Code's default).
 
 From a terminal: `node <plugin folder>/bin/land-train.mjs list | go <branch>... [--dry] | unlock` (`--json` for lines a
 program reads). Needs Node 18+ and git.

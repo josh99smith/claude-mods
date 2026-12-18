@@ -118,8 +118,20 @@ function settings(top) {
     exclude: own.exclude ?? [],
     /** Branches whose newest commit is older than this are left off the list. */
     maxAgeDays: own.maxAgeDays ?? 30,
+    /** Who settles a conflict the bump rule can't: 'claude' (Claude Code, headless, in the scratch worktree),
+     *  another shell command (it gets the same brief on stdin), or false to set the branch aside as before. */
+    // (LAND_TRAIN_RESOLVE overrides it for one run: a stand-in resolver in a test, or 'false')
+    resolve: (process.env.LAND_TRAIN_RESOLVE === 'false' ? false : process.env.LAND_TRAIN_RESOLVE) ?? own.resolve ?? 'claude',
+    /** The longest one conflict may take to settle before the branch is set aside. */
+    resolveMinutes: own.resolveMinutes ?? 15,
+    /** The model the resolver runs on ('' for Claude Code's own default). */
+    resolveModel: own.resolveModel ?? '',
   };
 }
+
+/** A train's own scratch worktree (the folder `go` makes in the temp folder): never a branch to land. */
+const SCRATCH = /^land-train-/;
+const isScratch = path => SCRATCH.test(String(path).split(/[\\/]/).pop());
 
 const globRe = g => new RegExp('^' + g.split('*').map(p => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('.*') + '$');
 const matchesAny = (name, globs) => globs.some(g => globRe(g).test(name));
@@ -181,8 +193,9 @@ async function candidates(top, cfg) {
     refs.set(name, e);
   }
   // Worktrees with no branch, whose commit isn't in the base.
+  // (a crashed train's scratch stack is not anyone's work: its commits are copies of the branches it took)
   for (const t of trees) {
-    if (t.branch || !t.head || git(['merge-base', '--is-ancestor', t.head, baseRef]).ok) continue;
+    if (t.branch || !t.head || isScratch(t.path) || git(['merge-base', '--is-ancestor', t.head, baseRef]).ok) continue;
     refs.set(`worktree/${t.path.split(/[\\/]/).pop()}`, { local: t.head, tree: t });
   }
 
@@ -207,10 +220,21 @@ async function candidates(top, cfg) {
   }
   out.sort((a, b) => b.time - a.time);
 
+  // Branches that change the same files: the likeliest to conflict when stacked together, so the list says so
+  // up front (the train will try to settle it, but a person may rather land one first).
+  for (const b of out) {
+    // (prose files skipped: notes and indexes every session appends to rarely conflict in a way that matters)
+    const code = fs => fs.filter(f => !matchesAny(f.split('/').pop(), cfg.skipCheckFor));
+    const mine = new Set(code(b.allFiles));
+    b.overlaps = out.filter(o => o !== b && code(o.allFiles).some(f => mine.has(f))).map(o => o.name);
+    if (b.overlaps.length) b.note = [b.note, `shares files with ${b.overlaps.join(', ')}`].filter(Boolean).join('; ');
+  }
+  for (const b of out) delete b.allFiles;
+
   // Worktrees with changes and nothing committed to land: named, so nothing goes missing without a reason.
   const main = trees[0]?.path;
   const notReady = trees
-    .filter(t => t.dirty && !used.has(t.path) && t.path !== main)
+    .filter(t => t.dirty && !used.has(t.path) && t.path !== main && !isScratch(t.path))
     .map(t => ({ name: t.branch ?? `worktree/${t.path.split(/[\\/]/).pop()}`, path: t.path, note: 'changes not committed yet: commit them in that session, then refresh' }));
   return { base: baseRef, branches: out, notReady };
 }
@@ -229,6 +253,8 @@ function details(baseRef, ref, shas) {
   files.sort((x, y) => y.add + y.del - (x.add + x.del));
   return {
     commits,
+    // (only what the waiting commits touch: the fork-point diff also carries work that landed under other hashes)
+    allFiles: [...new Set(lines(git(['log', '--no-walk=unsorted', '--name-only', '--format=', ...shas]).out))],
     files: files.slice(0, 40),
     fileCount: files.length,
     added: files.reduce((n, f) => n + f.add, 0),
@@ -309,41 +335,144 @@ function settleBump(wt, file, rules) {
   return true;
 }
 
-/** Cherry-picks each branch's unlanded commits onto the scratch worktree, in order. */
-function stack(wt, cfg, picked) {
+/** git settings for every pick: rerere remembers how a conflict was settled and replays it the next time the
+ *  same conflict comes up (a branch set aside today and tried again tomorrow), and zdiff3 shows the common
+ *  ancestor in the markers, which is what the resolver needs to tell the two sides' intents apart. */
+const PICK = ['-c', 'rerere.enabled=true', '-c', 'rerere.autoUpdate=true', '-c', 'merge.conflictStyle=zdiff3'];
+const unmerged = wt => lines(git(['diff', '--name-only', '--diff-filter=U'], { cwd: wt }).out);
+const MARKER = /^(<<<<<<< |\|\|\|\|\|\|\| |=======$|>>>>>>> )/m;
+
+/** What the resolver is told: the commit being replayed, its own change to the conflicted files, and the rules. */
+function brief(wt, c, b, files) {
+  const msg = git(['show', '-s', '--format=%B', c], { cwd: wt }).out;
+  const own = git(['show', '--format=', c, '--', ...files], { cwd: wt }).out.split('\n');
+  const diff = own.length > 600 ? [...own.slice(0, 600), `... (${own.length - 600} more lines: git show ${c.slice(0, 9)})`] : own;
+  return [
+    'You are settling a git cherry-pick conflict in this checkout for an automated landing. Nobody is watching: do not ask questions.',
+    '',
+    `The commit being replayed (${c.slice(0, 9)}, from ${b.name}) onto the current HEAD:`,
+    msg,
+    '',
+    `Conflicted files: ${files.join(', ')}. They hold zdiff3 conflict markers: "<<<<<<< HEAD" is what is already landed (keep it),`,
+    '"||||||| " the common ancestor, ">>>>>>> " the commit being replayed.',
+    '',
+    'Rules:',
+    '- Keep BOTH intents: everything HEAD already has, plus what this commit meant to change, rewritten to fit HEAD as it is now.',
+    '- If HEAD already holds this commit\'s change (the same work landed another way), keep HEAD\'s version.',
+    '- Edit only the conflicted files. Remove every conflict marker. Keep the file\'s own line endings and style.',
+    '- Read the surrounding code (git log -p, git show) when a side\'s meaning is unclear; never invent new behavior.',
+    '- Do not commit, stage, or run any other git command that changes state. When done, reply with one line per file saying how you settled it.',
+    '- If a conflict cannot be settled safely, leave that file\'s markers in place and say why: the branch will be set aside for a person.',
+    '',
+    'The commit\'s own change to those files:',
+    ...diff,
+  ].join('\n');
+}
+
+/** Runs the resolver on one conflicted pick. True when every conflicted file came back clean and nothing else
+ *  was touched; the caller stages and continues. */
+async function settleConflict(wt, cfg, b, c, files) {
+  if (!cfg.resolve) return false;
+  const label = `${files.join(', ')} (${b.name})`;
+  say(`  conflict in ${label}: asking ${cfg.resolve === 'claude' ? 'Claude' : 'the resolver'} to settle it`);
+  emit('out', { text: `settling ${label}`, lines: 0 });
+  const command = cfg.resolve === 'claude'
+    ? ['claude', '-p', '--permission-mode', 'acceptEdits', '--output-format', 'text',
+        '--allowedTools', 'Read', 'Edit', 'Write', 'Grep', 'Glob', '"Bash(git log:*)"', '"Bash(git show:*)"', '"Bash(git diff:*)"',
+        ...(cfg.resolveModel ? ['--model', cfg.resolveModel] : [])].join(' ')
+    : cfg.resolve;
+  const answer = await new Promise(done => {
+    let out = '';
+    child = spawn(command, { cwd: wt, shell: true, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const timer = setTimeout(() => { say(`  the resolver ran past ${cfg.resolveMinutes} minutes: stopped`); child?.kill(); }, cfg.resolveMinutes * 60000);
+    child.stdout.on('data', d => { out += d; });
+    child.stderr.on('data', d => { out += d; });
+    child.on('error', e => { clearTimeout(timer); child = null; done({ ok: false, out: String(e.message) }); });
+    child.on('close', code => { clearTimeout(timer); child = null; done({ ok: code === 0, out }); });
+    child.stdin.end(brief(wt, c, b, files));
+  });
+  for (const l of lines(answer.out).slice(-8)) say(`    ${l.slice(0, 200)}`);
+  if (!answer.ok) return false;
+  const left = files.filter(f => !existsSync(join(wt, f)) || MARKER.test(readFileSync(join(wt, f), 'utf8')));
+  if (left.length) { say(`  markers left in ${left.join(', ')}: set aside`); return false; }
+  const strays = lines(git(['diff', '--name-only'], { cwd: wt }).out).filter(f => !files.includes(f));
+  if (strays.length) { say(`  the resolver also changed ${strays.join(', ')}: set aside`); return false; }
+  return true;
+}
+
+/** Cherry-picks each branch's unlanded commits onto the scratch worktree, in order. A conflict goes to rerere
+ *  first, then the bump rule, then the resolver; only what none of them settles sets the branch aside.
+ *  `noResolve` names branches the resolver may not touch (their settling failed the check once already). */
+async function stack(wt, cfg, picked, noResolve = new Set()) {
   const results = [];
   for (const b of picked) {
     const before = must(git(['rev-parse', 'HEAD'], { cwd: wt }), 'git rev-parse');
     const commits = unlanded('HEAD', b.ref, b.name, wt);
     if (!commits.length) { results.push({ ...b, status: 'empty', note: 'nothing left to land' }); emit('branch', { name: b.name, status: 'empty', note: 'nothing left to land' }); continue; }
     let trouble = null;
+    const settled = new Set();
     for (const c of commits) {
-      let r = git(['cherry-pick', '--allow-empty', c], { cwd: wt });
+      let r = git([...PICK, 'cherry-pick', '--allow-empty', c], { cwd: wt });
       if (r.ok) continue;
-      if (/empty/i.test(r.err + r.out) && !lines(git(['diff', '--name-only', '--diff-filter=U'], { cwd: wt }).out).length) {
+      if (/empty/i.test(r.err + r.out) && !unmerged(wt).length) {
         git(['cherry-pick', '--skip'], { cwd: wt });
         continue;
       }
-      const conflicted = lines(git(['diff', '--name-only', '--diff-filter=U'], { cwd: wt }).out);
-      if (conflicted.length && conflicted.every(f => settleBump(wt, f, cfg.bump))) {
+      let conflicted = unmerged(wt);
+      // (rerere's autoUpdate stages the files it settled from memory: what's still unmerged is what's left)
+      const fromMemory = /Resolved '|Staged '/.test(r.err + r.out);
+      if (conflicted.length && conflicted.every(f => settleBump(wt, f, cfg.bump))) { git(['add', ...conflicted], { cwd: wt }); conflicted = []; }
+      let here = [];
+      if (conflicted.length && !noResolve.has(b.name) && await settleConflict(wt, cfg, b, c, conflicted)) {
         git(['add', ...conflicted], { cwd: wt });
-        r = git(['-c', 'core.editor=true', 'cherry-pick', '--continue'], { cwd: wt });
-        if (r.ok) continue;
+        here = conflicted;
+        conflicted = [];
+      }
+      if (!conflicted.length) {
+        r = git([...PICK, '-c', 'core.editor=true', 'cherry-pick', '--continue'], { cwd: wt });
+        if (!r.ok && /empty/i.test(r.err + r.out)) { git(['cherry-pick', '--skip'], { cwd: wt }); continue; } // (the change was already there)
+        if (r.ok) {
+          if (fromMemory) say(`  ${c.slice(0, 9)}: conflict settled the way it was settled before (rerere)`);
+          if (here.length) {
+            // (say in the landed commit which files the train settled, so git log shows it was a machine's merge)
+            here.forEach(f => settled.add(f));
+            const msg = git(['log', '-1', '--format=%B'], { cwd: wt }).out;
+            const who = cfg.resolve === 'claude' ? 'Claude' : 'the resolver';
+            git(['commit', '--amend', '--allow-empty', '-F', '-'], { cwd: wt, input: `${msg}\n\nLand-train: conflicts in ${here.join(', ')} settled by ${who} while stacking\n` });
+          }
+          continue;
+        }
       }
       git(['cherry-pick', '--abort'], { cwd: wt });
-      trouble = conflicted.length ? `conflicts in ${conflicted.join(', ')}` : (lines(r.err).pop() || 'cherry-pick failed');
+      const still = unmerged(wt);
+      trouble = conflicted.length || still.length ? `conflicts in ${(conflicted.length ? conflicted : still).join(', ')}` : (lines(r.err).pop() || 'cherry-pick failed');
       break;
     }
     if (trouble) {
       git(['reset', '--hard', before], { cwd: wt });
+      const how = noResolve.has(b.name) ? 'its settled version failed the check' : cfg.resolve ? 'the resolver could not settle it' : 'no resolver set';
       results.push({ ...b, status: 'skipped', note: trouble });
-      emit('branch', { name: b.name, status: 'skipped', note: `${trouble} (land it on its own after resolving)` });
+      emit('branch', { name: b.name, status: 'skipped', note: `${trouble}: ${how} (rebase it onto ${cfg.base} in its worktree, then land again)` });
     } else {
-      results.push({ ...b, status: 'stacked', note: `${commits.length} commit(s)` });
-      emit('branch', { name: b.name, status: 'stacked', note: `${commits.length} commit(s)` });
+      const note = `${commits.length} commit(s)${settled.size ? `, conflicts in ${[...settled].join(', ')} settled` : ''}`;
+      results.push({ ...b, status: 'stacked', note, settled: [...settled] });
+      emit('branch', { name: b.name, status: 'stacked', note });
     }
   }
   return results;
+}
+
+/** Removes scratch worktrees a crashed train left behind (only call with the lock held: then none is live). */
+function sweepScratch(keep) {
+  for (const l of lines(git(['worktree', 'list', '--porcelain']).out)) {
+    if (!l.startsWith('worktree ')) continue;
+    const p = l.slice(9);
+    if (!isScratch(p) || resolve(p) === resolve(keep)) continue;
+    git(['worktree', 'remove', '--force', p]);
+    rmSync(p, { recursive: true, force: true });
+    say(`removed a scratch worktree a stopped train left: ${p}`);
+  }
+  git(['worktree', 'prune']);
 }
 
 /** The child the train is waiting on (the guard or the check), killed if the train is stopped. */
@@ -413,7 +542,9 @@ async function go(top, cfg) {
   // (stopped mid-way, from the pane or Ctrl+C: put the lock back rather than leave it to go stale)
   for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.once(sig, () => { child?.kill(); say('stopped: nothing landed'); cleanup(); process.exit(130); });
   try {
-    if (!DRY) { step('lock'); lock = await takeLock(top, remote); }
+    if (!DRY) { step('lock'); lock = await takeLock(top, remote); sweepScratch(wt); }
+    /** Branches whose settled conflicts failed the check: tried again without the resolver (so set aside). */
+    const noResolve = new Set();
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       step('stack');
       must(git(['fetch', remote, base]), 'git fetch');
@@ -425,7 +556,7 @@ async function go(top, cfg) {
         if (existsSync(from) && !existsSync(join(wt, l))) symlinkSync(from, join(wt, l), process.platform === 'win32' ? 'junction' : 'dir');
       }
       say(`stacking onto ${remote}/${base} (${baseSha.slice(0, 8)})${attempt > 1 ? `, attempt ${attempt}` : ''}`);
-      const results = stack(wt, cfg, picked);
+      const results = await stack(wt, cfg, picked, noResolve);
       const landing = results.filter(r => r.status === 'stacked');
       const skipped = results.filter(r => r.status === 'skipped');
       if (!landing.length) return fail('nothing could be stacked', { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
@@ -447,6 +578,14 @@ async function go(top, cfg) {
       else if (files.length && files.every(f => matchesAny(f, cfg.skipCheckFor) || matchesAny(f.split('/').pop(), cfg.skipCheckFor))) say('only files the check skips are landing: no check to run');
       else {
         const bad = await runStep('check', cfg.check, wt);
+        // (a machine-settled conflict is the likeliest thing to break the check: stack again without those
+        // branches' settling, so the rest still land, rather than failing the whole train)
+        const settledHere = landing.filter(l => l.settled?.length && !noResolve.has(l.name));
+        if (bad && settledHere.length && landing.length > settledHere.length) {
+          say(`the check failed with conflicts the train settled in ${settledHere.map(l => l.name).join(', ')}: stacking again without them\n${bad}`);
+          settledHere.forEach(l => noResolve.add(l.name));
+          continue;
+        }
         if (bad) return fail(`the check failed on the stacked result, so nothing landed. Land fewer branches to find which one breaks it:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
       }
 
