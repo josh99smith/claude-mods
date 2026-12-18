@@ -9,6 +9,8 @@
 //
 //   node land-train.mjs list [--json]                    branches with work the base doesn't have
 //   node land-train.mjs go <branch>... [--dry] [--json]  land them, in the order given
+//        --allow=<branch>                                a person has said that branch may do what the guard
+//                                                        objects to (it runs guardAllow instead)
 //   node land-train.mjs unlock                           clear a lock this or a crashed train left
 //
 // Run it from anywhere inside the project's git repository. Settings come from .claude/land.json in the
@@ -35,6 +37,8 @@ const cmd = args[0];
 const JSON_OUT = args.includes('--json');
 const DRY = args.includes('--dry');
 const names = args.slice(1).filter(a => !a.startsWith('--'));
+/** The branches a person cleared past the guard's objection, by name. */
+const allowed = new Set(args.filter(a => a.startsWith('--allow=')).map(a => a.slice(8)));
 // (a reader that goes away, the pane closed, mustn't crash the train between its steps and leave the lock held)
 process.stdout.on('error', () => {});
 
@@ -107,6 +111,8 @@ function settings(top) {
     check: own.check ?? null,
     /** Shell command run before the check (the project's own safety guards); same rule. */
     guard: own.guard ?? null,
+    /** The guard for a branch a person cleared (--allow=<branch>): the same command, let past what it objected to. */
+    guardAllow: own.guardAllow ?? null,
     /** When every file landing matches one of these, the check is skipped (prose has nothing to check). */
     skipCheckFor: own.skipCheckFor ?? ['*.md'],
     /** Folders linked from the main checkout into the scratch worktree, so the check has its dependencies. */
@@ -175,7 +181,13 @@ async function candidates(top, cfg) {
   }
   // (every worktree's status at once: the one slow call each, so side by side)
   const statuses = await Promise.all(trees.map(t => (existsSync(t.path) ? gitAsync(['status', '--porcelain'], { cwd: t.path }) : { ok: false, out: '' })));
-  trees.forEach((t, i) => { t.dirty = statuses[i].ok && !!statuses[i].out; });
+  trees.forEach((t, i) => {
+    const changed = statuses[i].ok ? lines(statuses[i].out) : [];
+    t.dirty = changed.length > 0;
+    // (files git has never had are often a session's scratch: named in the details, not worth a warning)
+    t.untracked = changed.filter(l => l.startsWith('?? ')).map(l => l.slice(3));
+    t.edited = changed.length > t.untracked.length;
+  });
   const byBranch = new Map(trees.filter(t => t.branch).map(t => [t.branch, t]));
 
   // Branches not in the base, with their tip's time, in one call.
@@ -215,8 +227,8 @@ async function candidates(top, cfg) {
     const [time, subject] = git(['log', '-1', '--no-merges', '--format=%ct%x00%s', ref]).out.split('\0');
     const tree = e.tree ?? byBranch.get(name);
     if (tree) used.add(tree.path);
-    if (tree?.dirty) note = [note, 'its worktree also has uncommitted changes, which will not land'].filter(Boolean).join('; ');
-    out.push({ name, ref, count: shas.length, subject, time: Number(time), worktree: tree?.path ?? null, dirty: !!tree?.dirty, note, ...details(baseRef, ref, shas) });
+    if (tree?.edited) note = [note, 'its worktree also has uncommitted changes, which will not land'].filter(Boolean).join('; ');
+    out.push({ name, ref, count: shas.length, subject, time: Number(time), worktree: tree?.path ?? null, dirty: !!tree?.edited, untracked: tree?.untracked.slice(0, 20) ?? [], note, ...details(baseRef, ref, shas) });
   }
   out.sort((a, b) => b.time - a.time);
 
@@ -455,7 +467,8 @@ async function stack(wt, cfg, picked, noResolve = new Set()) {
       emit('branch', { name: b.name, status: 'skipped', note: `${trouble}: ${how} (rebase it onto ${cfg.base} in its worktree, then land again)` });
     } else {
       const note = `${commits.length} commit(s)${settled.size ? `, conflicts in ${[...settled].join(', ')} settled` : ''}`;
-      results.push({ ...b, status: 'stacked', note, settled: [...settled] });
+      const tip = must(git(['rev-parse', 'HEAD'], { cwd: wt }), 'git rev-parse');
+      results.push({ ...b, status: 'stacked', note, settled: [...settled], tip });
       emit('branch', { name: b.name, status: 'stacked', note });
     }
   }
@@ -509,11 +522,40 @@ function runStep(label, command, wt) {
   });
 }
 
+/** Runs the guard over the stack: null when it passes. When it objects, the guard runs again at each branch's place
+ *  in the stack to find whose work it objects to: { name, bad, canAllow }, or { bad } when it's no one branch's (the
+ *  guard fails on the base alone). Cleared branches are stacked last, so the others still face the whole guard. */
+async function guardStack(wt, cfg, baseSha, landing) {
+  const commandFor = l => (allowed.has(l.name) ? cfg.guardAllow : cfg.guard);
+  const at = (sha, command) => {
+    must(git(['checkout', '--force', '--quiet', '--detach', sha], { cwd: wt }), 'git checkout');
+    return runStep('guard', command, wt);
+  };
+  const top = landing[landing.length - 1];
+  const lastPlain = landing.filter(l => !allowed.has(l.name)).pop();
+  let bad = lastPlain ? await at(lastPlain.tip, cfg.guard) : null;
+  if (!bad && top !== lastPlain) bad = await at(top.tip, cfg.guardAllow);
+  if (!bad) {
+    must(git(['checkout', '--force', '--quiet', '--detach', top.tip], { cwd: wt }), 'git checkout');
+    return null;
+  }
+  say('the guard objected: finding which branch it means');
+  if (await at(baseSha, cfg.guard)) return { bad };
+  for (const l of landing) {
+    const why = await at(l.tip, commandFor(l));
+    if (!why) continue;
+    const canAllow = !!cfg.guardAllow && !allowed.has(l.name) && !(await at(l.tip, cfg.guardAllow));
+    return { name: l.name, bad: why, canAllow };
+  }
+  return { bad };
+}
+
 // ---------------------------------------------------------------- go
 
 async function go(top, cfg) {
   if (!names.length) return fail('name at least one branch to land (list shows them)');
   const { remote, base } = cfg;
+  if (allowed.size && cfg.guard && !cfg.guardAllow) return fail('--allow needs "guardAllow" in .claude/land.json: the guard command that lets a cleared branch past');
   plan(cfg);
   step('find');
   const { branches } = await candidates(top, cfg);
@@ -525,6 +567,8 @@ async function go(top, cfg) {
     else emit('branch', { name: n, status: 'empty', note: 'no unlanded work under that name' });
   }
   if (!picked.length) return fail('none of those branches has work to land');
+  // (cleared branches go on top, so the guard can judge the others without them)
+  picked.sort((a, b) => Number(allowed.has(a.name)) - Number(allowed.has(b.name)));
 
   const mainCheckout = lines(git(['worktree', 'list', '--porcelain']).out)[0].slice(9);
   const wt = mkdtempSync(join(tmpdir(), 'land-train-'));
@@ -545,6 +589,8 @@ async function go(top, cfg) {
     if (!DRY) { step('lock'); lock = await takeLock(top, remote); sweepScratch(wt); }
     /** Branches whose settled conflicts failed the check: tried again without the resolver (so set aside). */
     const noResolve = new Set();
+    /** Branches the guard objected to, set aside while the rest land. */
+    const blocked = [];
     for (let attempt = 1; attempt <= ATTEMPTS; attempt++) {
       step('stack');
       must(git(['fetch', remote, base]), 'git fetch');
@@ -556,10 +602,10 @@ async function go(top, cfg) {
         if (existsSync(from) && !existsSync(join(wt, l))) symlinkSync(from, join(wt, l), process.platform === 'win32' ? 'junction' : 'dir');
       }
       say(`stacking onto ${remote}/${base} (${baseSha.slice(0, 8)})${attempt > 1 ? `, attempt ${attempt}` : ''}`);
-      const results = await stack(wt, cfg, picked, noResolve);
+      const results = await stack(wt, cfg, picked.filter(b => !blocked.some(x => x.name === b.name)), noResolve);
       const landing = results.filter(r => r.status === 'stacked');
-      const skipped = results.filter(r => r.status === 'skipped');
-      if (!landing.length) return fail('nothing could be stacked', { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+      const skipped = [...results.filter(r => r.status === 'skipped'), ...blocked.map(b => ({ name: b.name, note: 'the guard objected to it' }))];
+      if (!landing.length) return fail(blocked.length ? `nothing landed: the guard objected to ${blocked.map(b => b.name).join(', ')}` : 'nothing could be stacked', { landed: [], blocked, skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
       const count = git(['rev-list', '--count', `${baseSha}..HEAD`], { cwd: wt }).out;
 
       if (DRY) {
@@ -569,8 +615,15 @@ async function go(top, cfg) {
 
       if (cfg.guard) {
         step('guard');
-        const bad = await runStep('guard', cfg.guard, wt);
-        if (bad) return fail(`the guard stopped the train:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+        const hit = await guardStack(wt, cfg, baseSha, landing);
+        if (hit?.name) {
+          // (one branch's trouble isn't the others': set it aside, say why, and stack the rest again)
+          blocked.push({ name: hit.name, note: hit.bad, canAllow: hit.canAllow });
+          emit('branch', { name: hit.name, status: 'skipped', note: `set aside, the guard objected:\n${hit.bad}` });
+          attempt--; // (the base didn't move: this isn't one of the tries)
+          continue;
+        }
+        if (hit) return fail(`the guard stopped the train, and not over any one branch:\n${hit.bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
       }
       step('check');
       const files = lines(git(['diff', '--name-only', `${baseSha}..HEAD`], { cwd: wt }).out);
@@ -586,7 +639,7 @@ async function go(top, cfg) {
           settledHere.forEach(l => noResolve.add(l.name));
           continue;
         }
-        if (bad) return fail(`the check failed on the stacked result, so nothing landed. Land fewer branches to find which one breaks it:\n${bad}`, { landed: [], skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
+        if (bad) return fail(`the check failed on the stacked result, so nothing landed. Land fewer branches to find which one breaks it:\n${bad}`, { landed: [], blocked, skipped: skipped.map(s => ({ name: s.name, note: s.note })) });
       }
 
       step('push');
@@ -599,6 +652,7 @@ async function go(top, cfg) {
           ok: true,
           text: `landed ${landing.length} branch(es), ${count} commit(s), on ${base}: ${landing.map(l => l.name).join(', ')}${skipped.length ? `\nset aside: ${skipped.map(s => `${s.name} (${s.note})`).join('; ')}` : ''}`,
           landed: landing.map(l => l.name),
+          blocked,
           skipped: skipped.map(s => ({ name: s.name, note: s.note })),
         });
         return;
@@ -635,7 +689,7 @@ async function main() {
       return;
     }
     default:
-      console.error('usage: land-train list [--json] | go <branch>... [--dry] [--json] | unlock');
+      console.error('usage: land-train list [--json] | go <branch>... [--allow=<branch>] [--dry] [--json] | unlock');
       process.exitCode = 2;
   }
 }

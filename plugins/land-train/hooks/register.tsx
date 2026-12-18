@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register } from 'claude-code'
 
-import type { Branch, Line, View } from '../types'
+import type { Blocked, Branch, Line, View } from '../types'
 
 // The panel over bin/land-train.mjs, which does the git work. The panel lists the branches with work the
 // base doesn't have, lets the person tick the ones to land, asks once more (landing deploys), then runs the
@@ -9,9 +9,9 @@ import type { Branch, Line, View } from '../types'
 
 const PANE = 'land-train'
 const TITLE = 'Land train'
-const IDLE: View = { phase: 'idle', base: '', branches: [], notReady: [], picked: [], open: [], log: [], dry: false, ok: false, error: '', steps: [], step: 0, stepAt: 0, startedAt: 0, now: 0, out: '', outLines: 0 }
+const IDLE: View = { phase: 'idle', base: '', branches: [], notReady: [], picked: [], blocked: [], allow: [], open: [], log: [], dry: false, ok: false, error: '', steps: [], step: 0, stepAt: 0, startedAt: 0, now: 0, out: '', outLines: 0 }
 // (change the tag when View's fields change: it declines what an earlier version stored)
-const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-4' })
+const view = atom({ plugin: 'land-train', key: 'view' } as const, IDLE, { shape: 'view-5' })
 
 /** The train running now, so Stop can signal it (module state: a reload ends the child anyway). */
 let running: Child | null = null
@@ -72,7 +72,7 @@ async function launch($: EngineInterface, dry: boolean) {
   const names = v.branches.map(b => b.name).filter(n => v.picked.includes(n))
   const t0 = Date.now()
   await set($, x => ({
-    ...x, phase: 'running', dry, ok: false, error: '', log: [],
+    ...x, phase: 'running', blocked: [], dry, ok: false, error: '', log: [],
     steps: [], step: 0, stepAt: t0, startedAt: t0, now: t0, out: '', outLines: 0,
   }))
   // (a tick a second, so the timers move and the status line says the train is alive even while the check is quiet)
@@ -84,7 +84,7 @@ async function launch($: EngineInterface, dry: boolean) {
     })
   })
   const cwd = await $.session.cwd()
-  const argv = ['node', script($), 'go', ...names, '--json', ...(dry ? ['--dry'] : [])]
+  const argv = ['node', script($), 'go', ...names, '--json', ...v.allow.map(n => `--allow=${n}`), ...(dry ? ['--dry'] : [])]
   let token: Child
   try {
     token = (await $.process.open({ argv, cwd })).token
@@ -100,6 +100,7 @@ async function launch($: EngineInterface, dry: boolean) {
     try {
       const e = JSON.parse(raw) as {
         type: string; text?: string; name?: string; status?: string; note?: string; ok?: boolean
+        blocked?: Blocked[]
         n?: number; steps?: string[]; lines?: number
       }
       if (e.type === 'step') {
@@ -114,7 +115,7 @@ async function launch($: EngineInterface, dry: boolean) {
       else if (e.type === 'done') {
         ended = true
         line = { kind: 'done', text: e.text ?? '' }
-        await set($, x => ({ ...x, ok: !!e.ok }))
+        await set($, x => ({ ...x, ok: !!e.ok, blocked: e.blocked ?? [] }))
       } else line = { kind: 'say', text: e.text ?? '' }
     } catch {
       line = { kind: 'say', text: raw }
@@ -141,7 +142,7 @@ async function launch($: EngineInterface, dry: boolean) {
   tick.cancel()
   $.ui.status(undefined)
   if (buf.trim()) await take(buf.trim())
-  await set($, x => ({ ...x, phase: 'done', error: ended ? x.error : x.error || 'the train stopped before it finished: nothing landed after the last line above' }))
+  await set($, x => ({ ...x, phase: 'done', allow: [], error: ended ? x.error : x.error || 'the train stopped before it finished: nothing landed after the last line above' }))
   if (!dry) await refresh($).then(() => set($, x => ({ ...x, phase: 'done' })))
   const after = await read($, view)
   if (!dry) $.ui.toast(after.ok ? 'Land train: landed' : 'Land train: stopped, see the panel')
@@ -170,6 +171,8 @@ export const register: Register = on => {
     const toggle = (name: string) => () =>
       set($, x => ({ ...x, picked: x.picked.includes(name) ? x.picked.filter(p => p !== name) : [...x.picked, name] }))
     const n = v.picked.length
+    // (clearing a branch past the guard asks first like any landing, and takes that branch alone)
+    const clear = (name: string) => () => set($, x => ({ ...x, phase: 'confirm', picked: [name], allow: [name] }))
     const show = (name: string) => () =>
       set($, x => ({ ...x, open: x.open.includes(name) ? x.open.filter(p => p !== name) : [...x.open, name] }))
 
@@ -226,6 +229,7 @@ export const register: Register = on => {
                       ))}
                     </Box>
                     {b.fileCount > b.files.length && <Text dimColor>  … and {b.fileCount - b.files.length} more files</Text>}
+                    {(b.untracked?.length ?? 0) > 0 && <Text dimColor>New files in its worktree, not in git: {b.untracked?.join(', ')}</Text>}
                   </Box>
                 )}
               </Box>
@@ -251,9 +255,15 @@ export const register: Register = on => {
                 <Text>• {b.name} <Text dimColor>({b.subject})</Text></Text>
               ))}
             </Box>
+            {v.blocked.filter(b => v.allow.includes(b.name)).map(b => (
+              <Box flexDirection="column">
+                <Text color="warning">The guard objected to {b.name}. Land it only if you mean this:</Text>
+                <Text dimColor>{b.note}</Text>
+              </Box>
+            ))}
             <Box flexDirection="row" gap={1}>
               <Box flexGrow={1} />
-              <Button key="cancel" onPress={() => set($, x => ({ ...x, phase: 'idle' }))}>Cancel</Button>
+              <Button key="cancel" onPress={() => set($, x => ({ ...x, phase: 'idle', allow: [] }))}>Cancel</Button>
               <Button key="yes" variant="primary" onPress={() => launch($, false)}>Yes, land {n}</Button>
             </Box>
           </Box>
@@ -308,6 +318,14 @@ export const register: Register = on => {
           </Box>
         )}
 
+        {v.phase === 'done' && v.blocked.filter(b => b.canAllow && v.branches.some(x => x.name === b.name)).map(b => (
+          <Box key={`blocked:${b.name}`} flexDirection="row" gap={1}>
+            <Text color="warning">{b.name} was set aside by the guard</Text>
+            <Box flexGrow={1} />
+            <Button key={`allow:${b.name}`} onPress={clear(b.name)}>It's meant: land it</Button>
+          </Box>
+        ))}
+
         <Box flexDirection="row" gap={1}>
           <Box flexGrow={1} />
           {v.phase === 'running' && (
@@ -322,7 +340,7 @@ export const register: Register = on => {
             <Button key="dry" dimColor onPress={() => launch($, true)}>Dry run</Button>
           )}
           {!busy && v.phase !== 'confirm' && v.phase !== 'done' && (
-            <Button key="land" variant="primary" onPress={() => n && set($, x => ({ ...x, phase: 'confirm' }))}>
+            <Button key="land" variant="primary" onPress={() => n && set($, x => ({ ...x, phase: 'confirm', allow: [] }))}>
               {n ? `Land ${n} selected` : 'Tick branches to land'}
             </Button>
           )}

@@ -129,3 +129,37 @@ test('a running train shows its steps, a timer and the check\'s newest line', as
   finish()
   await ui.unmount()
 })
+
+test('a branch the guard set aside can be landed on its own, after asking', async ($, on) => {
+  on('command.register', () => ({ value: { command: 'land-train' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('session.cwd', () => ({ value: '/p' }))
+  on('process.run', () => ({ value: { exitCode: 0, stdout: JSON.stringify(LIST) + '\n', stderr: '' } as never }))
+  const ran: string[][] = []
+  on('process.open', (_, e) => { ran.push([...(e as unknown as { argv: string[] }).argv]); return { value: { token: `t${ran.length}` } as never } })
+  const blocked = [{ name: 'claude/a', note: 'takes 10 files back', canAllow: true }]
+  let reads = 0
+  on('process.read', () => {
+    reads++
+    if (reads === 1) return { value: { stream: 'stdout', text: JSON.stringify({ type: 'done', ok: true, text: 'landed 1', blocked }) + '\n' } as never }
+    return { value: { exit: { code: 0 } } as never }
+  })
+  await $.command.run({ command: 'land-train', args: '' } as never)
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  await ui.press({ key: 'b:claude/a' })
+  await ui.press({ key: 'b:claude/b' })
+  await ui.press({ key: 'land' })
+  await ui.press({ key: 'yes' })
+  expect(ran[0].some(a => a.startsWith('--allow'))).toBe(false)
+  await ui.press({ key: 'allow:claude/a' })
+  expect(await ui.find({ type: 'Text', text: /takes 10 files back/ })).toBeDefined()
+  expect((await ui.find({ key: 'yes' }))?.text).toMatch(/Yes, land 1/)
+  expect(ran.length).toBe(1)
+  await ui.press({ key: 'yes' })
+  expect(ran[1]).toContain('--allow=claude/a')
+  expect(ran[1]).toContain('claude/a')
+  expect(ran[1].includes('claude/b')).toBe(false)
+  await ui.unmount()
+})

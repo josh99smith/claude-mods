@@ -1,6 +1,6 @@
 {
   "name": "land-train",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Land several sessions' branches on main together: pick them in a panel (/land-train), one check, one push, a lock so landings never race, and conflicts settled by Claude.",
   "author": {
     "name": "josh99smith"

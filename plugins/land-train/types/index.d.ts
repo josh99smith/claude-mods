@@ -7,7 +7,10 @@ export type Branch = {
   /** Its newest commit's time, in seconds. */
   time: number
   worktree: string | null
+  /** Its worktree has edits to files git tracks, not committed. */
   dirty: boolean
+  /** New files in its worktree git has never had (at most 20): usually scratch, so named rather than warned of. */
+  untracked?: string[]
   note: string
   /** The commits waiting to land, newest first (at most 30). */
   commits: { sha: string; time: number; author: string; subject: string }[]
@@ -21,6 +24,15 @@ export type Branch = {
 /** One line of a train's progress. */
 export type Line = { kind: 'say' | 'branch' | 'done' | 'error'; text: string; status?: string }
 
+/** A branch the project's guard objected to, set aside while the rest landed. */
+export type Blocked = {
+  name: string
+  /** What the guard said. */
+  note: string
+  /** The guard would pass it if a person says the objection is meant. */
+  canAllow: boolean
+}
+
 export type Phase = 'idle' | 'loading' | 'confirm' | 'running' | 'done'
 
 /** Everything the panel draws. */
@@ -31,6 +43,10 @@ export type View = {
   picked: string[]
   /** Worktrees with changes not committed yet, so not landable: named so nothing goes missing silently. */
   notReady: { name: string; path: string; note: string }[]
+  /** The last train's branches the guard objected to. */
+  blocked: Blocked[]
+  /** The branches the person is clearing past the guard, for the landing being confirmed or run. */
+  allow: string[]
   /** The branches whose details are shown. */
   open: string[]
   log: Line[]

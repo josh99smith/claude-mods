@@ -36,6 +36,9 @@ during it, and goes round again. The land train lands them **together**.
   `Land-train:` line. If the check then fails, the train stacks again without the branches it settled, so the rest
   still land. Only what none of them settles is set aside and named.
 - **The list warns first**: a branch that changes the same files as another waiting branch says `shares files with …`.
+- **The guard sets aside one branch, not the train.** When the project's guard objects, the train finds whose work it
+  means, sets that branch aside with the reason and lands the rest. If the objection is to something you meant (a
+  deliberate revert), **It's meant: land it** lands that branch on its own after asking; needs `guardAllow`.
 - A crashed train's scratch worktree is never offered as a branch, and the next train removes it.
 - A lock on the remote (`refs/land-train/lock`) stops two trains, from any machines, running at once. A crashed one's
   lock goes stale after 30 minutes. **Stop** in the panel, or Ctrl+C, releases it.
@@ -56,6 +59,7 @@ Run it from your computer. A cloud container's git proxy may refuse the push to 
   "base": "main",
   "check": "npm run check",
   "guard": "node tools/my-guards.mjs",
+  "guardAllow": "node tools/my-guards.mjs --allow-reverts",
   "skipCheckFor": ["*.md"],
   "link": ["node_modules"],
   "bump": [{ "file": "public/sw.js", "pattern": "const VERSION = 'v(\\d+)'" }],
@@ -70,6 +74,8 @@ Run it from your computer. A cloud container's git proxy may refuse the push to 
 
 - `check`: a shell command run once on the stacked result; failing stops the train. With none, it pushes unchecked.
 - `guard`: a command run before the check, for a project's own safety rules.
+- `guardAllow`: the guard for a branch you cleared: the same command, let past the objection you can mean. With none,
+  the button never shows.
 - `skipCheckFor`: when every landing file matches, the check is skipped.
 - `link`: folders linked from the main checkout into the scratch worktree, so the check has its dependencies.
 - `bump`: a conflict where both sides bumped this numbered line settles as the larger number plus one.
@@ -78,7 +84,7 @@ Run it from your computer. A cloud container's git proxy may refuse the push to 
   command (it gets the brief on stdin and edits the files in place), or `false` to set conflicted branches aside.
   `resolveMinutes` caps one conflict; `resolveModel` picks the model (empty: Claude Code's default).
 
-From a terminal: `node <plugin folder>/bin/land-train.mjs list | go <branch>... [--dry] | unlock` (`--json` for lines a
+From a terminal: `node <plugin folder>/bin/land-train.mjs list | go <branch>... [--allow=<branch>] [--dry] | unlock` (`--json` for lines a
 program reads). Needs Node 18+ and git.
 
 ## Install
