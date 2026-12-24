@@ -17,9 +17,9 @@
 // project (all optional; see the README). No dependencies: Node 18+ and git.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 const LOCK_REF = 'refs/land-train/lock';
 /** Where the train marks each branch tip it landed, so the commits it took aren't offered again (they landed
@@ -283,6 +283,38 @@ function unlanded(onto, ref, name, cwd) {
   if (!marker) return commits;
   const done = new Set(lines(git(['rev-list', marker], at).out));
   return commits.filter(c => !done.has(c));
+}
+
+/** What state each worktree's work is in, for the dots on the sessions' titles. A path is anything inside one;
+ *  the main checkout and other repositories are left out. Reads only what's here: no fetch, so it's quick. */
+function treeStates(cfg, paths) {
+  const common = cwd => git(['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd }).out;
+  const repo = common(process.cwd());
+  const baseRef = `${cfg.remote}/${cfg.base}`;
+  const trees = [];
+  const roots = new Map();
+  for (const asked of paths) {
+    let dir = asked;
+    while (dir !== dirname(dir) && !(existsSync(dir) && statSync(dir).isDirectory())) dir = dirname(dir);
+    const [root, gitDir, commonDir] = lines(git(['rev-parse', '--path-format=absolute', '--show-toplevel', '--git-dir', '--git-common-dir'], { cwd: dir }).out);
+    // (a claimed worktree that was removed resolves to whatever holds its folder)
+    if (!existsSync(asked)) { trees.push({ asked, path: asked, gone: true, dirty: false, ahead: 0, head: '' }); if (gitDir === commonDir) continue; }
+    if (!root || commonDir !== repo || gitDir === commonDir) continue;
+    if (!roots.has(root)) {
+      const branch = git(['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: root }).out;
+      const status = git(['status', '--porcelain'], { cwd: root });
+      if (!status.ok) continue;
+      roots.set(root, {
+        path: root,
+        gone: false,
+        dirty: status.out !== '',
+        ahead: unlanded(baseRef, 'HEAD', branch || `worktree/${root.split(/[\\/]/).pop()}`, root).length,
+        head: git(['rev-parse', 'HEAD'], { cwd: root }).out,
+      });
+    }
+    trees.push({ asked, ...roots.get(root) });
+  }
+  return { repo, base: git(['rev-parse', baseRef]).out, trees };
 }
 
 // ---------------------------------------------------------------- the lock
@@ -647,6 +679,8 @@ async function go(top, cfg) {
       if (push.ok) {
         const marks = landing.map(l => `+${must(git(['rev-parse', l.ref]), 'git rev-parse')}:${LANDED}${l.name}`);
         const marked = git(['push', remote, ...marks]);
+        // (here too, so a landed branch reads as landed before the next fetch)
+        for (const l of landing) git(['update-ref', `${LANDED}${l.name}`, l.ref]);
         if (!marked.ok) say(`landed, but couldn't mark the branches as landed (${lines(marked.err).pop()}): they may be offered again`);
         emit('done', {
           ok: true,
@@ -683,13 +717,14 @@ async function main() {
       return;
     }
     case 'go': return go(top, cfg);
+    case 'state': return emit('state', treeStates(cfg, names));
     case 'unlock': {
       const r = git(['push', cfg.remote, `:${LOCK_REF}`]);
       say(r.ok ? 'lock cleared' : `no lock cleared: ${lines(r.err).pop()}`);
       return;
     }
     default:
-      console.error('usage: land-train list [--json] | go <branch>... [--allow=<branch>] [--dry] [--json] | unlock');
+      console.error('usage: land-train list [--json] | go <branch>... [--allow=<branch>] [--dry] [--json] | state --json <path>... | unlock');
       process.exitCode = 2;
   }
 }

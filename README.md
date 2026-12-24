@@ -47,6 +47,11 @@ during it, and goes round again. The land train lands them **together**.
   timers for the train and the step, and the check's newest output line; the status line says the same.
 - **Details** on a branch shows every commit waiting to land and the files it changes (+/− lines).
 - **Dry run** stacks and reports without the check or the push.
+- **Each session's title in the Claude app shows where its work stands**: 🟡 changes not committed, 🟠 committed and
+  waiting to land, 🟢 landed. A session is matched to the worktree it first edits or commits in. Its dot is brought up
+  to date as its turn ends, and every session's dot when one of them next ends a turn after the base moved, however
+  the work landed. Only the dot changes, never your words; the app asks first where you typed the title yourself.
+  Needs the desktop app: elsewhere nothing is renamed.
 - It never touches a session's worktree or branch. Their next rebase drops what landed.
 
 Run it from your computer. A cloud container's git proxy may refuse the push to `main`.

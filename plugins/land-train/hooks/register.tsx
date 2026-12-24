@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { Child, EngineInterface, Register } from 'claude-code'
 
 import type { Blocked, Branch, Line, View } from '../types'
+import { isCommit, mark, pathsIn, touch } from './titles'
 
 // The panel over bin/land-train.mjs, which does the git work. The panel lists the branches with work the
 // base doesn't have, lets the person tick the ones to land, asks once more (landing deploys), then runs the
@@ -143,6 +144,7 @@ async function launch($: EngineInterface, dry: boolean) {
   $.ui.status(undefined)
   if (buf.trim()) await take(buf.trim())
   await set($, x => ({ ...x, phase: 'done', allow: [], error: ended ? x.error : x.error || 'the train stopped before it finished: nothing landed after the last line above' }))
+  if (!dry) void mark($)
   if (!dry) await refresh($).then(() => set($, x => ({ ...x, phase: 'done' })))
   const after = await read($, view)
   if (!dry) $.ui.toast(after.ok ? 'Land train: landed' : 'Land train: stopped, see the panel')
@@ -155,6 +157,22 @@ export const register: Register = on => {
       description: 'Pick sessions\' branches and land them on main together (one check, one push)',
     })
     return next(e)
+  })
+
+  // (the dots on the sessions' titles: where this session worked, then its state as the turn ends)
+  on('tool.call', async ($, e, next) => {
+    const r = await next(e)
+    if (e.tool === 'Edit' || e.tool === 'Write') touch(e.file_path)
+    else if ((e.tool === 'Bash' || e.tool === 'PowerShell') && isCommit(e.command)) {
+      touch(await $.session.cwd(), ...pathsIn(e.command))
+      void mark($)
+    }
+    return r
+  })
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    if (!e.agentId) void mark($)
+    return r
   })
 
   on('command.run', { command: 'land-train' }, async $ => {
